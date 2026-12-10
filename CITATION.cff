@@ -1,0 +1,79 @@
+cff-version: 1.2.0
+message: >-
+  If you use MitoCurator, please cite the manuscript below, which is in
+  preparation, and this repository for the version of the software you ran.
+  This entry will be updated with the journal, year and DOI once the article
+  is published.
+title: MitoCurator
+abstract: >-
+  Evidence-driven curation pipeline for metazoan mitochondrial genomes assembled
+  from long reads, short reads or hybrid data. It does not only annotate: it
+  repairs the sequence from direct read evidence, never from a global VCF, and
+  records every curation decision in an append-only JSONL audit log with the
+  evidence, the proposed candidate, the action taken, the exact commands and the
+  tool versions.
+type: software
+authors:
+  - given-names: Thiago
+    family-names: Mafra Batista
+    affiliation: >-
+      Instituto Nacional da Mata Atlântica, Ministério da Ciência, Tecnologia e Inovação, Santa Teresa, Espírito Santo, Brazil
+  - given-names: Heron
+    family-names: Oliveira Hilário
+    affiliation: >-
+      Conservation Genetics Lab, Postgraduate Program in Biodiversity and Environment, Pontifical Catholic University of Minas Gerais (PUC Minas), Belo Horizonte, Brazil
+  - given-names: Rewther
+    family-names: Nunes
+    affiliation: >-
+      Bioinformatics and Biodiversity Laboratory (LBB), Academic Institute of Health and Biological Sciences, State University of Goiás–UnU of Iporá, Iporá, Brazil
+  - given-names: Daniel
+    family-names: Cardoso de Carvalho
+    affiliation: >-
+      Conservation Genetics Lab, Postgraduate Program in Biodiversity and Environment, Pontifical Catholic University of Minas Gerais (PUC Minas), Belo Horizonte, Brazil
+  - given-names: Glória Regina
+    family-names: Franco
+    affiliation: >-
+      Departamento de Bioquímica e Imunologia, Universidade Federal de Minas Gerais, Belo Horizonte, Minas Gerais, Brazil
+repository-code: https://github.com/thiagomaframg/mitocurator
+license: MIT
+version: 0.1.0-dev
+keywords:
+  - mitochondrial genome
+  - mitogenome curation
+  - genome annotation
+  - sequence curation
+  - reproducibility
+  - audit log
+  - metazoa
+  - bioinformatics pipeline
+
+preferred-citation:
+  type: article
+  title: >-
+    MitoCurator: an evidence-driven pipeline for reproducible curation of
+    metazoan mitochondrial genomes
+  authors:
+    - given-names: Thiago
+      family-names: Mafra Batista
+      affiliation: >-
+        Instituto Nacional da Mata Atlântica, Ministério da Ciência, Tecnologia e Inovação, Santa Teresa, Espírito Santo, Brazil
+    - given-names: Heron
+      family-names: Oliveira Hilário
+      affiliation: >-
+        Conservation Genetics Lab, Postgraduate Program in Biodiversity and Environment, Pontifical Catholic University of Minas Gerais (PUC Minas), Belo Horizonte, Brazil
+    - given-names: Rewther
+      family-names: Nunes
+      affiliation: >-
+        Bioinformatics and Biodiversity Laboratory (LBB), Academic Institute of Health and Biological Sciences, State University of Goiás–UnU of Iporá, Iporá, Brazil
+    - given-names: Daniel
+      family-names: Cardoso de Carvalho
+      affiliation: >-
+        Conservation Genetics Lab, Postgraduate Program in Biodiversity and Environment, Pontifical Catholic University of Minas Gerais (PUC Minas), Belo Horizonte, Brazil
+    - given-names: Glória Regina
+      family-names: Franco
+      affiliation: >-
+        Departamento de Bioquímica e Imunologia, Universidade Federal de Minas Gerais, Belo Horizonte, Minas Gerais, Brazil
+  notes: >-
+    Manuscript in preparation. Running title: Evidence-driven mitogenome
+    curation. Corresponding author: Thiago Mafra Batista. The journal,
+    year and DOI will be added once the article is published.

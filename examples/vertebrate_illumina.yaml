@@ -1,0 +1,48 @@
+# MitoCurator — vertebrate mitogenome, paired-end Illumina reads.
+#
+# Genetic code 2, GenBank division VRT, and the two settings that short reads
+# actually change: the minimap2 preset (reads.technology: illumina → -ax sr) and
+# the pair of FASTQ keys.
+#
+# Replace every /absolute/path/to/… below. All paths must be ABSOLUTE.
+# Parameters left out here come from the versioned defaults in
+# mitocurator/assets/default_params.yaml; all of them are documented, with the
+# measurement behind each one, in docs/configuration.md.
+
+project:
+  name: vertebrate_illumina
+  organism: "Genus species"
+  topology: circular
+  genetic_code: 2              # vertebrate mitochondrial
+  gb_division: VRT
+  rotate_to: COX1
+
+input:
+  mitogenome: /absolute/path/to/annotated_assembly.gb
+  reference_gb: /absolute/path/to/reference_mitogenome.gb
+
+output:
+  outdir: /absolute/path/to/vertebrate_illumina_output
+
+reads:
+  technology: illumina         # → minimap2 -ax sr
+  illumina_r1: /absolute/path/to/sample_R1.fastq.gz
+  illumina_r2: /absolute/path/to/sample_R2.fastq.gz
+
+# refinement:
+  # Read from the control region annotated in the reference. Declare the pair if
+  # the reference has none: the A+T scan rarely finds a vertebrate control region.
+  # control_region_flanks: [["tRNA-Pro", "tRNA-Phe"]]
+
+local_consensus:
+  enabled: true
+  mode: suggest
+  # With 150 bp reads a gene is covered by hundreds to thousands of reads, and
+  # only mafft_max_reads of them reach the alignment — a random subsample with a
+  # fixed seed, not chosen by where each read falls along the gene. Raising it
+  # costs MAFFT time.
+  mafft_max_reads: 500
+  threads: 16
+
+final_molecule:
+  enabled: true

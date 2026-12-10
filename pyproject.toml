@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mitocurator"
+version = "0.1.0-dev"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = ["biopython", "pandas", "pyyaml", "pysam"]
+
+[project.scripts]
+mitocurator = "mitocurator.cli:main"
+
+# Explicit, so the build does not depend on what else happens to sit in the
+# working directory: flat-layout auto-discovery takes a leftover run output
+# directory for a second top-level package and refuses to build.
+[tool.setuptools]
+packages = ["mitocurator"]
+
+[tool.setuptools.package-data]
+mitocurator = ["assets/*.yaml"]

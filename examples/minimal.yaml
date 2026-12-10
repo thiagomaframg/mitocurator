@@ -1,0 +1,38 @@
+# MitoCurator — minimal configuration.
+#
+# The smallest config that runs. Copy it, replace the four paths and the values
+# under `project`, and go.
+#
+# Every parameter left out here comes from the versioned defaults in
+# mitocurator/assets/default_params.yaml, which this file is merged on top of.
+# All of them are documented, with the measurement behind each one, in
+# docs/configuration.md.
+#
+# All paths must be ABSOLUTE. The pipeline creates subdirectories and calls
+# external tools from other working directories, so relative paths break.
+
+project:
+  name: my_run                 # names the run; also the output directory if output.outdir is omitted
+  organism: "Genus species"    # goes on the GenBank SOURCE line of the final molecule
+  genetic_code: 5              # 5 = invertebrate mitochondrial, 2 = vertebrate mitochondrial
+  gb_division: INV             # GenBank division for the LOCUS line: INV, VRT, MAM, PLN…
+                               # The final step fails without it.
+  rotate_to: COX1              # gene the circular molecule is rotated to start at
+
+input:
+  mitogenome: /absolute/path/to/annotated_assembly.gb   # GenBank from MitoFinder, MITOS2 or MitoZ
+  reference_gb: /absolute/path/to/reference_mitogenome.gb
+
+output:
+  outdir: /absolute/path/to/mitocurator_output
+
+reads:
+  technology: hifi                            # hifi | ont | clr | illumina
+  hifi: /absolute/path/to/reads.fastq.gz      # the key has to match the technology:
+                                              # hifi | ont | clr | illumina_r1 + illumina_r2
+
+# refinement:
+  # The tRNAs flanking the control region. Left out, they are read from the control
+  # region annotated in input.reference_gb. If the reference has none, declare them,
+  # e.g. [["tRNA-Pro", "tRNA-Phe"]]; [] leaves only the A+T-rich scan.
+  # control_region_flanks: [["tRNA-Pro", "tRNA-Phe"]]

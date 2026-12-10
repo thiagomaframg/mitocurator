@@ -1,0 +1,50 @@
+#!/bin/bash
+# E1 for one dataset, one annotated input, one mode.
+# usage: run_e1.sh <label> <input.gb> <reads.fastq.gz> <reference.gb> <genetic_code> <suggest|apply> <outroot>
+# Runs the MitoCurator code of this checkout (PYTHONPATH), with the tools of the
+# conda env "mitocurator" (fixed versions; check `tools` in the audit log).
+# MITFI_JAR must point to MiTFi's mitfi.jar. Optional, per dataset:
+#   GB_DIVISION (default INV), READS_TECH (hifi | ont | clr; default hifi),
+#   CONSENSUS_CANDIDATE  local_consensus.consensus_candidate: off (default) | rescue | rescue_detect
+#   CR_FLANKS   refinement.control_region_flanks as YAML, e.g. '[["tRNA-Pro", "tRNA-Phe"]]'
+#               (unset = the pipeline default, the Hymenoptera pair).
+set -euo pipefail
+label=$1 input_gb=$2 reads=$3 ref_gb=$4 code=$5 mode=$6 outroot=$7
+repo=$(cd "$(dirname "$0")/.." && pwd)
+run=$outroot/${label}_${mode}
+mkdir -p "$run"
+cfg=$run/config.yaml
+cat > "$cfg" <<EOF
+project:
+  name: ${label}_${mode}
+  organism: "benchmark"
+  topology: circular
+  genetic_code: ${code}
+  gb_division: ${GB_DIVISION:-INV}
+  rotate_to: COX1
+input:
+  mitogenome: ${input_gb}
+  reference_gb: ${ref_gb}
+output:
+  outdir: ${run}/out
+reads:
+  technology: ${READS_TECH:-hifi}
+  ${READS_TECH:-hifi}: ${reads}
+tools:
+  mitfi_jar: ${MITFI_JAR:?set MITFI_JAR to the path of mitfi.jar}
+local_consensus:
+  enabled: true
+  mode: ${mode}
+  threads: 16
+  consensus_candidate: "${CONSENSUS_CANDIDATE:-off}"
+final_molecule:
+  enabled: true
+EOF
+if [ -n "${CR_FLANKS:-}" ]; then
+  printf 'refinement:\n  control_region_flanks: %s\n' "$CR_FLANKS" >> "$cfg"
+fi
+cd "$run"
+export PYTHONPATH=$repo
+conda run -n mitocurator python -c "import mitocurator; print('mitocurator from', mitocurator.__file__)" | tee run.log
+/usr/bin/time -v conda run -n mitocurator --no-capture-output \
+  python -m mitocurator.cli run --config "$cfg" >> run.log 2> time.log

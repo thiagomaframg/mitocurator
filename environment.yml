@@ -1,0 +1,22 @@
+name: mitocurator
+channels:
+  - conda-forge
+  - bioconda
+# Pinned to the versions used for the benchmark: other tool versions can change candidates.
+dependencies:
+  - python=3.11.15
+  - biopython=1.87
+  - pandas=3.0.2
+  - pyyaml=6.0.3
+  - pysam=0.24.0
+  - minimap2=2.30
+  - samtools=1.23.1
+  - bcftools=1.23.1
+  - blast=2.17.0
+  - mafft=7.526
+  - seqkit=2.13.0
+  - racon=1.5.0           # only for local_consensus.consensus_candidate
+  # MiTFi (tRNA re-annotation) is a jar: it needs Java. The jar itself is not
+  # packaged; point tools.mitfi_jar at the copy shipped with MitoFinder.
+  - openjdk=21
+  - pip

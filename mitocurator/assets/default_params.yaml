@@ -1,0 +1,133 @@
+# MitoCurator — default parameters.
+#
+# Versioned defaults, shipped inside the package. The user's config.yaml is
+# merged on top of this file, key by key: anything declared there wins, anything
+# left out comes from here. So a user config only has to carry what is specific
+# to the run.
+#
+# What is NOT here, and why:
+#   - project.genetic_code and project.gb_division — taxon decisions, with no
+#     safe default. The final step stops when they are missing, on purpose.
+#   - input.mitogenome, input.reference_gb, output.outdir, the read paths — the
+#     run's own data.
+#   - tools.mitfi_jar — a jar has no canonical location; without it the tRNA
+#     re-annotation step is skipped with a warning.
+#   - polish.assembly_fasta, polish.hifi.reads, polish.illumina.r1/r2 — their
+#     absence is what keeps the optional polish step from running.
+#   - local_consensus.apply_genes — the per-gene approval list for apply mode.
+#     Its absence IS the default behaviour (every candidate that passes the
+#     gates); any value here would silently restrict every run to those genes.
+#
+# Every value here is documented, with the measurement behind it, in
+# docs/configuration.md.
+
+project:
+  name: mitocurator_run
+  topology: circular
+  # What rotation does when project.rotate_to is a gene on the − strand.
+  # as_is cuts at the gene's lowest coordinate, so the molecule starts at the
+  # gene's LAST codon; forward reverse-complements the molecule first, so it
+  # starts at the first. Same result either way for a gene on the + strand.
+  rotate_to_strand: as_is       # as_is | forward
+
+output:
+  # Prefixes identify the step, not the execution order.
+  step_dirs:
+    polish: 01_polish
+    local_consensus: 05_local_consensus
+    final_molecule: 07_final_molecule
+
+reads:
+  # hifi | ont | clr | illumina → minimap2 preset map-hifi | map-ont | map-pb | sr
+  technology: hifi
+
+tools:
+  minimap2: minimap2
+  samtools: samtools
+  bcftools: bcftools
+  blastn: blastn
+  tblastn: tblastn
+  blastp: blastp
+  mafft: mafft
+  seqkit: seqkit
+  arwen: arwen
+  mitofinder:
+    enabled: false
+    mode: python_interpreter      # python_interpreter | conda_env | wrapper
+    conda_executable: conda
+
+mitfi:
+  enabled: true
+  expected_trna_count: 22
+
+polish:
+  enabled: false
+  hifi:
+    min_mapq: 20
+    min_baseq: 13
+    min_dp: 5
+    min_qual: 20
+    threads: 8
+  illumina:
+    min_mapq: 20
+    min_baseq: 20
+    min_dp: 10
+    min_qual: 30
+    threads: 8
+
+refinement:
+  enabled: true
+  annotate_at_rich: true
+  at_rich_min_len: 500
+  at_rich_min_at: 75.0
+  at_rich_repeat_block_size: 55
+  at_rich_repeat_min_copies: 3
+  at_rich_repeat_min_identity: 0.75
+  # "reference": the tRNAs next to the control region annotated in
+  # input.reference_gb. A list of [5' tRNA, 3' tRNA] pairs is used as given;
+  # [] leaves only the A+T scan.
+  control_region_flanks: reference
+  find_missing_cds_candidates: true
+  find_cds_refinement_candidates: true
+  find_coord_shift_candidates: true
+  coord_shift_min_delta_nt: 9
+  orf_min_nt: 150
+  cds_refinement_window: 300
+
+gene_qc:
+  tblastn_evalue: 1.0e-5
+
+local_consensus:
+  enabled: true
+  mode: suggest                   # diagnose | suggest | apply
+  flank_bp: 200
+  min_mq: 20
+  min_depth: 5
+  maj_freq: 0.70
+  mafft_max_reads: 500
+  mafft_gap_col_threshold: 0.50
+  max_n_fraction: 0.05
+  completeness_min_ratio: 0.80
+  completeness_min_cov: 0.70
+  min_identity_pct: 70.0
+  min_read_pident: 75.0
+  pident_valley_ratio: 0.25
+  scaffold_min_identity_pct: 98.0
+  tblastn_evalue: 1.0e-5
+  shift_nt: 60
+  length_tol_frac: 0.15
+  max_stops_in_read: 0
+  # A second candidate from the racon consensus of the whole molecule; see
+  # docs/configuration.md. Quoted: unquoted, YAML reads off as false.
+  consensus_candidate: "off"      # off | rescue | rescue_detect
+  consensus_detect_margin_nt: 30
+  threads: 8
+
+final_molecule:
+  enabled: true
+  at_window_size: 500
+  at_min_pct: 85.0
+  at_min_len: 500
+
+report:
+  enabled: true

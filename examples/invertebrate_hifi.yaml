@@ -1,0 +1,52 @@
+# MitoCurator — invertebrate mitogenome, PacBio HiFi reads.
+#
+# The scenario the pipeline was built on: a hymenopteran mitogenome assembled
+# from HiFi reads, annotated externally, with a congeneric reference. Genetic
+# code 5, GenBank division INV.
+#
+# Replace every /absolute/path/to/… below. All paths must be ABSOLUTE.
+# Parameters left out here come from the versioned defaults in
+# mitocurator/assets/default_params.yaml; all of them are documented, with the
+# measurement behind each one, in docs/configuration.md.
+
+project:
+  name: invertebrate_hifi
+  organism: "Genus species"
+  topology: circular
+  genetic_code: 5              # invertebrate mitochondrial
+  gb_division: INV
+  rotate_to: COX1
+
+input:
+  mitogenome: /absolute/path/to/annotated_assembly.gb
+  reference_gb: /absolute/path/to/reference_mitogenome.gb
+
+output:
+  outdir: /absolute/path/to/invertebrate_hifi_output
+
+reads:
+  technology: hifi             # → minimap2 -ax map-hifi
+  hifi: /absolute/path/to/hifi_reads.fastq.gz
+
+tools:
+  # MiTFi is a jar and there is no default path for it. Without this key the
+  # tRNA re-annotation step is skipped with a warning — the rest still runs.
+  mitfi_jar: /absolute/path/to/MitoFinder/mitfi/mitfi.jar
+
+mitfi:
+  enabled: true
+  expected_trna_count: 22
+
+# refinement:
+  # Read from the control region annotated in the reference. Declare the pair if
+  # the reference has none, e.g. many Hymenoptera:
+  # control_region_flanks: [["tRNA-Ile", "tRNA-Gln"]]
+
+local_consensus:
+  enabled: true
+  mode: suggest                # suggest → review audit_log.jsonl → apply
+  threads: 8
+
+final_molecule:
+  enabled: true
+  # expected_length: 19526     # if set, the final report compares the length it got
