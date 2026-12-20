@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -8,8 +9,9 @@ from Bio import SeqIO
 from Bio.Data import CodonTable
 from Bio.SeqFeature import FeatureLocation, SeqFeature
 
-from .io import infer_format
-from .utils import INCOMPLETE_STOP_NOTE, ensure_dir, incomplete_stop, safe_get
+from .io import feature_name, infer_format
+from .utils import (INCOMPLETE_STOP_NOTE, PARTIAL_STOPS, coding_nt, ensure_dir,
+                    incomplete_stop, safe_get)
 
 
 _VALID_GB_DIVISIONS = {
@@ -63,27 +65,43 @@ def detect_at_rich_region(
             in_run = False
     if in_run:
         intervals.append((start, n - 1))
-    if (circular
-            and len(intervals) > 1
-            and intervals[0][0] == 0
-            and intervals[-1][1] == n - 1):
-        first = intervals.pop(0)
-        last = intervals.pop(-1)
-        intervals.insert(0, (last[0], first[1] + n))
-
-    candidates: List[Dict[str, Any]] = []
+    # The runs above are window starts. The region is made of the bases those
+    # windows cover, cut back to its highest-scoring stretch (A/T up, G/C down, by
+    # min_at_pct), which puts each boundary on a base and not on a window.
+    covered: List[List[int]] = []
     for s, e in intervals:
-        length = e - s + 1
+        e += window_size - 1
+        if covered and s <= covered[-1][1] + 1:
+            covered[-1][1] = max(covered[-1][1], e)
+        else:
+            covered.append([s, e])
+    if circular and len(covered) > 1 and covered[-1][1] - n >= covered[0][0] - 1:
+        first = covered.pop(0)
+        covered[-1][1] = max(covered[-1][1], first[1] + n)
+
+    p = min_at_pct / 100
+    candidates: List[Dict[str, Any]] = []
+    for s, e in covered:
+        stretch = (seq * 3)[s:s + min(e - s + 1, n)]
+        best_score, lo, hi, score, begin = 0.0, 0, -1, 0.0, 0
+        for k, base in enumerate(stretch):
+            if score <= 0:
+                score, begin = 0.0, k
+            score += (1 - p) if base in "AT" else -p
+            if score > best_score or (score == best_score and k - begin > hi - lo):
+                best_score, lo, hi = score, begin, k
+        length = hi - lo + 1
         if length < min_region_len:
             continue
-        region_seq = (seq + seq)[s : e + 1]
-        at_pct = sum(1 for b in region_seq if b in {"A", "T"}) / len(region_seq) * 100
+        region_seq = stretch[lo:hi + 1]
+        at_pct = sum(1 for b in region_seq if b in {"A", "T"}) / length * 100
+        start0 = (s + lo) % n
         candidates.append({
-            "start": (s % n) + 1,
-            "end": (e % n) + 1,
+            "start": start0 + 1,
+            "end": (start0 + length - 1) % n + 1,
             "length": length,
             "at_percent": round(at_pct, 3),
-            "wraps_around_origin": "yes" if e >= n else "no",
+            "wraps_around_origin": "yes" if start0 + length > n else "no",
             "_score": (at_pct, length),
         })
 
@@ -238,6 +256,27 @@ def run_final_molecule_preparation(
             # T or TA, plus the standard note. Done here, after rotation, because
             # /transl_except carries coordinates that rotation does not remap.
             partial = incomplete_stop(record, feat, int(tt))
+            # /transl_except carries coordinates that neither the splice nor the
+            # rotation remaps: the TERM ones are rewritten here (or dropped), and
+            # any other is kept only while it still points inside the CDS.
+            old = feat.qualifiers.pop("transl_except", [])
+            nt = coding_nt(feat, record.seq)
+            tail = nt[len(nt) - len(nt) % 3:]
+            if not partial and tail in PARTIAL_STOPS and any("aa:TERM" in x for x in old):
+                partial = tail
+            for x in old:
+                if "aa:TERM" in x:
+                    continue
+                pos = [int(n) for n in re.findall(r"\d+", x.split(",aa:")[0])]
+                if pos and all(any(p.start < n <= p.end for p in feat.location.parts)
+                               for n in pos):
+                    feat.qualifiers.setdefault("transl_except", []).append(x)
+                else:
+                    print(f"      WARNING: {feature_name(feat)}: /transl_except {x} is "
+                          f"outside the CDS and was removed; review it")
+            notes = feat.qualifiers.get("note", [])
+            if not partial and INCOMPLETE_STOP_NOTE in notes:
+                notes.remove(INCOMPLETE_STOP_NOTE)
             if partial:
                 s1, e1 = int(feat.location.start) + 1, int(feat.location.end)
                 if feat.location.strand == -1:
@@ -246,7 +285,8 @@ def run_final_molecule_preparation(
                 else:
                     a, b = e1 - len(partial) + 1, e1
                     pos = f"{a}..{b}" if b > a else f"{a}"
-                feat.qualifiers["transl_except"] = [f"(pos:{pos},aa:TERM)"]
+                feat.qualifiers.setdefault("transl_except", []).append(
+                    f"(pos:{pos},aa:TERM)")
                 notes = feat.qualifiers.setdefault("note", [])
                 if INCOMPLETE_STOP_NOTE not in notes:
                     notes.append(INCOMPLETE_STOP_NOTE)
@@ -267,6 +307,8 @@ def run_final_molecule_preparation(
     _AT_RICH_KEYWORDS = {"at-rich", "at rich", "a+t-rich", "control region"}
 
     def _is_at_rich_feature(feat) -> bool:
+        if feat.type == "D-loop":   # an annotator's control region: keep it, add none
+            return True
         if feat.type != "misc_feature":
             return False
         notes = " ".join(feat.qualifiers.get("note", [])).lower()
@@ -287,7 +329,7 @@ def run_final_molecule_preparation(
             "requires manual review" in n
             for n in existing.qualifiers.get("note", [])
         )
-        if not is_low_confidence:
+        if not is_low_confidence and existing.type == "misc_feature":
             existing.qualifiers["note"] = _STANDARD_AT_NOTES
         # Never strip the inference qualifier — it is the evidence trail.
         start, end, length = _span(existing.location, len(record.seq))
@@ -379,7 +421,7 @@ def run_final_molecule_preparation(
     lines.extend([
         "",
         "## Interpretation guardrails\n",
-        "- This step prepares a candidate final mitochondrial molecule with explicit circular mitochondrial genomic DNA annotation.",
+        f"- This step prepares a candidate final mitochondrial molecule annotated as {topology} mitochondrial genomic DNA.",
         "- Biological circularity and absence of CNVs are not proven here; coverage and CNV validation are handled separately.",
     ])
 

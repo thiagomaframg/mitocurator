@@ -126,7 +126,7 @@ for mode in ("apply", "suggest"):
     tmp = Path(tempfile.mkdtemp(prefix="truncated_stop_"))
     rec = molecule(BODY, "T")
     config = {"project": {"genetic_code": CODE}, "input": {}, "reads": {},
-              "local_consensus": {}}
+              "local_consensus": {"apply_genes": "all", "apply_without_review": True}}
     entries = repair_cds_local_consensus(config, rec, [], tmp, mode=mode)
     lc = tmp / "05_local_consensus"
     log = [json.loads(x) for x in open(lc / "audit_log.jsonl")]

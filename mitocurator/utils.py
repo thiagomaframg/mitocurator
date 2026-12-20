@@ -1,5 +1,7 @@
 from __future__ import annotations
 from pathlib import Path
+import os
+import shlex
 import subprocess
 import shutil
 import yaml
@@ -38,7 +40,55 @@ def load_config(path: str | Path) -> Dict[str, Any]:
         defaults = yaml.safe_load(handle) or {}
     with open(path, "r", encoding="utf-8") as handle:
         user = yaml.safe_load(handle) or {}
-    return _deep_merge(defaults, user)
+    config = _deep_merge(defaults, user)
+    _TOOL_PATHS.clear()
+    _TOOL_PATHS.update({k: v for k, v in (config.get("tools") or {}).items()
+                        if isinstance(v, str)})
+    return config
+
+
+# The executables of the config's `tools` block, set by load_config, so that what
+# check-tools reports is what runs.
+_TOOL_PATHS: Dict[str, str] = {}
+
+
+def tool(name: str) -> str:
+    """The executable to call for *name*: tools.<name>, else *name* on the PATH."""
+    return _TOOL_PATHS.get(name, name)
+
+
+def run_pipeline(*cmds: list, stdout: Path | None = None) -> str:
+    """Run cmds[0] | cmds[1] | ... without a shell and fail if any of them fails.
+
+    A shell pipeline reports the status of its last command only: a mapper that died
+    half way left a BAM that looked complete. stdout: file for the last command's
+    output, removed on failure. Returns the command line, for the audit log.
+    """
+    cmds = [[str(a) for a in c] for c in cmds]
+    out = open(stdout, "w") if stdout else None
+    procs: list = []
+    try:
+        for i, cmd in enumerate(cmds):
+            last = i == len(cmds) - 1
+            procs.append(subprocess.Popen(
+                cmd, stdin=procs[-1].stdout if procs else None,
+                stdout=out if last else subprocess.PIPE))
+            if i:
+                procs[i - 1].stdout.close()  # so that the writer sees a broken pipe
+        codes = [p.wait() for p in procs]
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        if out:
+            out.close()
+    line = " | ".join(shlex.join(c) for c in cmds)
+    if any(codes):
+        if stdout:
+            Path(stdout).unlink(missing_ok=True)
+        failed = ", ".join(f"{c[0]} exited {r}" for c, r in zip(cmds, codes) if r)
+        raise RuntimeError(f"Command failed ({failed}): {line}")
+    return line + (f" > {shlex.quote(str(stdout))}" if stdout else "")
 
 def ensure_dir(path: str | Path) -> Path:
     p = Path(path)
@@ -60,7 +110,7 @@ def which_or_path(value: str | None) -> str | None:
     if not value:
         return None
     if "/" in value:
-        return value if Path(value).exists() else None
+        return value if Path(value).is_file() and os.access(value, os.X_OK) else None
     return shutil.which(value)
 
 def safe_get(d: Dict[str, Any], keys: List[str], default=None):
@@ -74,11 +124,10 @@ def safe_get(d: Dict[str, Any], keys: List[str], default=None):
 
 def _run_tblastn(protein_fa: Path, genome_fa: Path, genetic_code: int,
                  out_tsv: Path, threads: int, evalue: float) -> str:
-    cmd = (f"tblastn -query {protein_fa} -subject {genome_fa}"
-           f" -db_gencode {genetic_code} -evalue {evalue}"
-           f" -outfmt 6 -num_threads {threads} -out {out_tsv}")
-    subprocess.run(cmd, shell=True, check=True)
-    return cmd
+    return run_pipeline([
+        tool("tblastn"), "-query", protein_fa, "-subject", genome_fa,
+        "-db_gencode", genetic_code, "-evalue", evalue,
+        "-outfmt", 6, "-num_threads", threads, "-out", out_tsv])
 
 
 def _best_tblastn_coords(tblastn_tsv: Path, query_len: int) -> tuple[int, int, int] | None:
@@ -309,6 +358,16 @@ PARTIAL_STOPS = ("T", "TA")
 INCOMPLETE_STOP_NOTE = "TAA stop codon is completed by the addition of 3' A residues to the mRNA"
 
 
+def coding_nt(feat, seq) -> str:
+    """A CDS from its first codon (/codon_start), 5'→3', upper case."""
+    return str(feat.extract(seq)).upper()[int(feat.qualifiers.get("codon_start", [1])[0]) - 1:]
+
+
+def cds_table(feat, default: int) -> int:
+    """The genetic code a CDS declares (/transl_table), else *default*."""
+    return int(feat.qualifiers.get("transl_table", [default])[0])
+
+
 def incomplete_stop(record, feat, genetic_code: int) -> str | None:
     """The truncated stop (T or TA) a CDS ends in, or None.
 
@@ -319,7 +378,7 @@ def incomplete_stop(record, feat, genetic_code: int) -> str | None:
     ends in that T, right before tRNA-Lys, while the annotator read on 14 nt into
     the tRNA to reach a full TAA.
     """
-    nt = str(feat.extract(record.seq)).upper()
+    nt = coding_nt(feat, record.seq)
     r = len(nt) % 3
     if r == 0 or nt[-r:] not in PARTIAL_STOPS:
         return None
@@ -348,7 +407,7 @@ def annotation_excludes_stop(feat, record, genetic_code: int) -> bool:
     wrong costs sensitivity exactly where it matters: treating a gene truncated
     by 30 nt as convention-trimmed reports the deviation as 27.
     """
-    nt = str(feat.extract(record.seq)).upper()
+    nt = coding_nt(feat, record.seq)
     nt = nt[: (len(nt) // 3) * 3]
     if not nt:
         return False

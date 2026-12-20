@@ -11,6 +11,10 @@
 set -euo pipefail
 label=$1 input_gb=$2 reads=$3 ref_gb=$4 code=$5 mode=$6 outroot=$7
 repo=$(cd "$(dirname "$0")/.." && pwd)
+# The config takes absolute paths, and the script changes directory before using it.
+abs() { echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"; }
+input_gb=$(abs "$input_gb") reads=$(abs "$reads") ref_gb=$(abs "$ref_gb")
+mkdir -p "$outroot" && outroot=$(cd "$outroot" && pwd)
 run=$outroot/${label}_${mode}
 mkdir -p "$run"
 cfg=$run/config.yaml
@@ -37,6 +41,8 @@ local_consensus:
   mode: ${mode}
   threads: 16
   consensus_candidate: "${CONSENSUS_CANDIDATE:-off}"
+  apply_genes: all
+  apply_without_review: true
 final_molecule:
   enabled: true
 EOF
@@ -46,5 +52,8 @@ fi
 cd "$run"
 export PYTHONPATH=$repo
 conda run -n mitocurator python -c "import mitocurator; print('mitocurator from', mitocurator.__file__)" | tee run.log
-/usr/bin/time -v conda run -n mitocurator --no-capture-output \
+# GNU time records peak memory; without it (macOS) the run goes untimed.
+timer=()
+/usr/bin/time -v true >/dev/null 2>&1 && timer=(/usr/bin/time -v)
+${timer[@]+"${timer[@]}"} conda run -n mitocurator --no-capture-output \
   python -m mitocurator.cli run --config "$cfg" >> run.log 2> time.log

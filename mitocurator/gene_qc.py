@@ -6,8 +6,8 @@ from Bio.Seq import Seq
 from Bio.SeqFeature import AfterPosition, BeforePosition
 import pandas as pd
 from .io import read_record, feature_name, normalize_gene_name
-from .refinement import _load_ref_proteins, _normalize_token
-from .utils import (PARTIAL_STOPS, clamp_span_to_rna, ensure_dir, incomplete_stop,
+from .refinement import _intergenic_gaps, _load_ref_proteins, _normalize_token
+from .utils import (PARTIAL_STOPS, clamp_span_to_rna, coding_nt, ensure_dir, incomplete_stop,
                     safe_get, stop_adjusted_span, tblastn_cds_span)
 
 # Overlap between two CDS beyond this is an annotation collision, not the
@@ -224,21 +224,21 @@ def summarize_features(record, genetic_code: int):
             "comment": ".",
         }
         if feat.type == "CDS":
-            nt = str(seq).upper()
+            nt = coding_nt(feat, record.seq)
             aa = translate_cds(nt, genetic_code)
             stops, internal, terminal = stop_report(aa, nt)
             row["length_aa"] = len(aa)
-            row["multiple_of_three"] = "yes" if length_nt % 3 == 0 else "no"
+            row["multiple_of_three"] = "yes" if len(nt) % 3 == 0 else "no"
             row["internal_stop_count"] = len(internal)
             row["internal_stop_positions"] = ",".join([str(s[0]) for s in internal]) if internal else "."
             # Truncated stop completed by polyadenylation: the length is not a
             # multiple of 3 by construction, and that is not a problem. See incomplete_stop.
             partial = None if terminal else incomplete_stop(record, feat, genetic_code)
             row["terminal_stop"] = "yes" if terminal else f"incomplete ({partial})" if partial else "no"
-            if length_nt % 3 != 0 and internal:
+            if len(nt) % 3 != 0 and internal:
                 row["status"] = "PROBLEM"
                 row["decision_hint"] = "CHECK_FRAMESHIFT_AND_INTERNAL_STOP"
-            elif length_nt % 3 != 0 and not partial:
+            elif len(nt) % 3 != 0 and not partial:
                 row["status"] = "PROBLEM"
                 row["decision_hint"] = "CHECK_LENGTH_NOT_MULTIPLE_OF_THREE"
             elif internal:
@@ -506,33 +506,32 @@ def cds_coordinate_qc(config: dict, record, outdir: Path) -> pd.DataFrame:
     return df.sort_values("_sort", na_position="last").drop(columns="_sort").reset_index(drop=True)
 
 
-def intergenic_regions(record):
-    intervals = []
-    for feat in record.features:
-        if feat.type == "source":
-            continue
-        start, end = feature_bounds(feat)
-        intervals.append((start, end, feat.type, feature_name(feat)))
-    intervals.sort()
+def intergenic_regions(record, circular: bool = True):
+    """Stretches no feature covers. Overlapping and nested features are merged
+    first; a join() counts by its parts; a gap across the origin of a circular
+    molecule has start > end."""
+    n = len(record.seq)
+
+    def neighbour(pos, at_start):
+        for f in record.features:
+            if f.type != "source" and any(
+                    int(p.start if at_start else p.end) == pos for p in f.location.parts):
+                return f"{f.type}:{feature_name(f)}"
+        return "."
+
     rows = []
-    for i in range(len(intervals) - 1):
-        a = intervals[i]
-        b = intervals[i+1]
-        gap_start = a[1] + 1
-        gap_end = b[0] - 1
-        if gap_end >= gap_start:
-            seq = record.seq[gap_start-1:gap_end]
-            length = len(seq)
-            at = 100.0 * (str(seq).upper().count("A") + str(seq).upper().count("T")) / length if length else 0
-            rows.append({
-                "start": gap_start,
-                "end": gap_end,
-                "length": length,
-                "AT_percent": round(at, 2),
-                "upstream_feature": f"{a[2]}:{a[3]}",
-                "downstream_feature": f"{b[2]}:{b[3]}",
-            })
-    return pd.DataFrame(rows)
+    for gap in _intergenic_gaps(record, circular):
+        rows.append({
+            "start": gap["start0"] + 1,
+            "end": gap["end0"],
+            "length": gap["length"],
+            "AT_percent": gap["at_content"],
+            "upstream_feature": neighbour(gap["start0"], False),
+            "downstream_feature": neighbour(gap["end0"] % n, True),
+        })
+    return pd.DataFrame(rows, columns=["start", "end", "length", "AT_percent",
+                                       "upstream_feature", "downstream_feature"])
+
 
 def diagnose(config: dict, outdir: Path):
     ensure_dir(outdir)
@@ -540,8 +539,12 @@ def diagnose(config: dict, outdir: Path):
     mitogenome = config["input"]["mitogenome"]
     rec, fmt = read_record(mitogenome)
 
+    if not any(f.type != "source" for f in rec.features):
+        raise ValueError(f"{mitogenome} has no annotated feature; diagnose needs an "
+                         "annotated GenBank (did the annotation step fail?)")
     feature_df = summarize_features(rec, genetic_code)
-    intergenic_df = intergenic_regions(rec)
+    topology = str(safe_get(config, ["project", "topology"], "circular"))
+    intergenic_df = intergenic_regions(rec, topology == "circular")
     coord_df = cds_coordinate_qc(config, rec, outdir)
 
     feature_df.to_csv(outdir / "gene_qc.tsv", sep="\t", index=False)

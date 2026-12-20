@@ -6,7 +6,8 @@ checks the gates do not make, the protein alignment of the annotation and of the
 candidate against the reference, where each reference protein came from, and the
 CDS QC. In a suggest run each SUGGEST candidate gets a checkbox, and the page
 writes the apply config — the run's own config with `local_consensus.mode:
-apply`, a new outdir and `apply_genes` set to the genes ticked.
+apply`, a new outdir, and `apply_genes` and `approved_candidates` set to what was
+ticked.
 
 Two checks here exist because of bugs found by reading candidates by hand:
 the splice offset (the apply writes the candidate over the span the anchor
@@ -29,11 +30,12 @@ from Bio.Seq import Seq
 
 from .io import feature_name
 from .refinement import _normalize_token
-from .utils import safe_get
+from .utils import cds_table, coding_nt, safe_get
 
 E = html.escape
 _CAND = ("APPLIED", "SUGGEST")
 _PLACEHOLDER = "__APPLY_GENES__"
+_IDS_PLACEHOLDER = "__APPROVED_CANDIDATES__"
 _LINE = 60
 
 
@@ -65,21 +67,23 @@ def _slot(entry: dict) -> tuple[str, bool]:
 def _last_run_entries(lc_dir: Path) -> list[dict]:
     """The current run's entries, for a report built after the run.
 
-    audit_log.jsonl is append-only across runs; summary.tsv is rewritten by the
-    last run that produced rows. The genes in summary.tsv, each with its last
-    entry in the log, are that run. A truncated-stop entry comes on top of the
-    gene's own, so it is counted apart and does not replace it.
+    audit_log.jsonl is append-only across runs; summary.tsv is rewritten by every
+    run and carries its run_id, so the run is the log's entries with that id. Logs
+    from before run_id: the genes in summary.tsv, each with its last entry (a
+    truncated-stop entry comes on top of the gene's own, so it is counted apart).
     """
     log, summ = lc_dir / "audit_log.jsonl", lc_dir / "summary.tsv"
     if not log.exists() or not summ.exists():
         return []
-    last = {}
-    for line in log.read_text().splitlines():
-        if line.strip():
-            a = json.loads(line)
-            last[_slot(a)] = a
-    keys = [_slot(r) for r in csv.DictReader(open(summ), delimiter="\t")]
-    return [last[k] for k in keys if k in last]
+    entries = [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
+    rows = list(csv.DictReader(open(summ), delimiter="\t"))
+    if not rows:
+        return []
+    run_id = rows[0].get("run_id")
+    if run_id:
+        return [a for a in entries if a.get("run_id") == run_id]
+    last = {_slot(a): a for a in entries}
+    return [last[_slot(r)] for r in rows if _slot(r) in last]
 
 
 def reference_provenance(ref_gb: Path, code: int) -> dict[str, dict]:
@@ -103,7 +107,7 @@ def reference_provenance(ref_gb: Path, code: int) -> dict[str, dict]:
             entry = {
                 "accession": rec.id, "organism": org,
                 "partial": "<" in loc or ">" in loc,
-                "aa": _protein(str(f.extract(rec.seq)), code),
+                "aa": _protein(coding_nt(f, rec.seq), cds_table(f, code)),
                 "overridden": [],
             }
             if g in prov:
@@ -113,7 +117,8 @@ def reference_provenance(ref_gb: Path, code: int) -> dict[str, dict]:
 
 
 def _apply_config_text(config_path: Path, outdir: Path) -> str:
-    """The run's own config, set to apply, with a placeholder for apply_genes."""
+    """The run's own config, set to apply, with placeholders for apply_genes and
+    approved_candidates."""
     raw = yaml.safe_load(Path(config_path).read_text()) or {}
     base = str(outdir).rstrip("/")
     for suffix in ("_suggest_output", "_suggest", "_output"):
@@ -124,6 +129,8 @@ def _apply_config_text(config_path: Path, outdir: Path) -> str:
     lc = raw.setdefault("local_consensus", {})
     lc["mode"] = "apply"
     lc["apply_genes"] = _PLACEHOLDER
+    lc["approved_candidates"] = _IDS_PLACEHOLDER
+    lc.pop("apply_without_review", None)
     return yaml.safe_dump(raw, sort_keys=False, allow_unicode=True)
 
 
@@ -232,10 +239,15 @@ def write_report(config: dict, config_path: Path, root: Path,
     fm_dir = root / safe_get(config, ["output", "step_dirs", "final_molecule"], "07_final_molecule")
 
     entries = lc_entries if lc_entries is not None else _last_run_entries(lc_dir)
+    molecule = [a for a in entries if a.get("gene") == "(molecule)"]
     entries = [a for a in entries if a.get("gene") != "(molecule)"]
 
     refined = SeqIO.read(root / "04_refinement" / "refined.gb", "genbank")
     final_gb = fm_dir / "final_molecule.gb"
+    # With the final step off, a final_molecule.gb there is from an earlier run.
+    if not safe_get(config, ["final_molecule", "enabled"], True):
+        final_gb = (lc_dir / "repaired.gb" if lc_mode == "apply"
+                    else root / "04_refinement" / "refined.gb")
     final = SeqIO.read(final_gb, "genbank") if final_gb.exists() else refined
     suggest = lc_mode != "apply"
     base = final   # what the user opens; in suggest only rotated, nothing applied
@@ -285,7 +297,7 @@ def write_report(config: dict, config_path: Path, root: Path,
     svg.append("</svg>")
 
     # candidates
-    rows, cards, warn_neigh, warn_splice = [], [], set(), set()
+    rows, cards, warn_neigh, warn_splice, warn_length = [], [], set(), set(), set()
     for a in entries:
         ev, c = a.get("evidence") or {}, a.get("candidate") or {}
         g, act = _normalize_token(a["gene"]), a["action"]
@@ -300,10 +312,17 @@ def write_report(config: dict, config_path: Path, root: Path,
             tail = len(seq) - len(seq.rstrip("N"))
             flags.append(f"{n} N would be written into the molecule"
                          + (f", {tail} of them in the 3′ tail" if tail else ""))
+        if ev.get("neighbour_regression"):
+            flags.append("the splice breaks " + "; ".join(
+                f"{k}: {v}" for k, v in ev["neighbour_regression"].items()))
+            warn_neigh.add(g)
         if ev.get("length_budget_exceeded"):
+            warn_length.add(g)
             flags.append(f"inserts more than the splice removes (ratio {ev.get('length_budget_ratio')})")
         if ev.get("drops_terminal_stop"):
             flags.append("drops the stop codon the annotation had")
+        if ev.get("invalid_ends"):
+            flags.append(f"no valid {' and '.join(ev['invalid_ends'])} end (start codon, stop or T/TA)")
         if ev.get("candidate_incomplete_stop"):
             flags.append(f"ends in a truncated stop ({ev['candidate_incomplete_stop']}) right before the "
                          f"next RNA, completed by polyadenylation; written with /transl_except")
@@ -334,8 +353,9 @@ def write_report(config: dict, config_path: Path, root: Path,
             fy = "—" if y is None else f"{y:.1f}"
             return f"{fx} → {fy}"
         cls = "ok" if act in _CAND else ("rej" if act.startswith("REJECTED") else "neu")
-        pick = (f'<input type="checkbox" class="pick" value="{E(a["gene"])}" '
-                f'aria-label="apply {E(a["gene"])}">' if suggest and act == "SUGGEST" else "")
+        pick = (f'<input type="checkbox" class="pick" value="{E(c["candidate_id"])}" '
+                f'data-gene="{E(a["gene"])}" aria-label="apply {E(a["gene"])}">'
+                if suggest and act == "SUGGEST" and c.get("candidate_id") else "")
         span = "—"
         if ev.get("splice_coords"):
             st, en, strand = _span(ev)
@@ -349,7 +369,8 @@ def write_report(config: dict, config_path: Path, root: Path,
             f"<td class='num'>{n if seq else '—'}</td>"
             f"<td class='num'>{pair(ev.get('annotated_protein_identity_pct'), ev.get('ref_protein_identity_pct'))}</td>"
             f"<td class='num'>{pair(ev.get('annotated_protein_coverage_pct'), ev.get('ref_protein_coverage_pct'))}</td>"
-            f"<td class='num'>{ev.get('reads_used_in_mafft', '—')}</td>"
+            f"<td class='num'>{ev.get('reads_used_in_mafft', '—')}"
+            f"{' pseudoreads' if ev.get('candidate_source') == 'racon_consensus' else ''}</td>"
             f"<td class='num'>{E(span)}</td>"
             f"<td class='flags'>{'<br>'.join(E(x) for x in flags)}</td></tr>")
 
@@ -360,10 +381,14 @@ def write_report(config: dict, config_path: Path, root: Path,
                    + (_alignment_html(ref_aa, _protein(seq, code), "candidate") if seq else ""))
         src = (f"reference: {E(p['accession'])} <i>{E(p['organism'])}</i>, {len(ref_aa)} aa"
                if p else "no reference protein for this gene")
+        # The racon route counts copies of one consensus sequence, not reads.
+        racon = ev.get("candidate_source") == "racon_consensus"
+        count = ("<b>racon consensus route:</b> the numbers below count copies of the "
+                 "consensus (pseudoreads), not reads. Pseudoreads" if racon else "reads")
         cards.append(
             f"<details id='g-{E(g)}' class='card'><summary><b>{E(a['gene'])}</b> · "
             f"<span class='pill {cls}'>{E(act)}</span> · {src}</summary>"
-            f"<p class='sub'>reads fetched {ev.get('reads_fetched_from_bam', '—')}, with a tblastn hit "
+            f"<p class='sub'>{count} fetched {ev.get('reads_fetched_from_bam', '—')}, with a tblastn hit "
             f"{ev.get('reads_with_tblastn_hit', '—')}, passing the stop filter "
             f"{ev.get('reads_passing_stop_filter', '—')}, in MAFFT {ev.get('reads_used_in_mafft', '—')}; "
             f"read identity cutoff {ev.get('reads_pident_cutoff', '—')}% "
@@ -411,21 +436,24 @@ def write_report(config: dict, config_path: Path, root: Path,
         name = json.dumps(Path(config_path).stem + "_apply.yaml")
         export = f"""<h2>Apply config</h2>
 <p>Tick the SUGGEST candidates to apply in the table above. Unticked candidates are
-still rebuilt by the apply run and logged as <code>NOT_SELECTED</code>. The config is
-this run's own, with <code>local_consensus.mode: apply</code> and a new
+still rebuilt by the apply run and logged as <code>NOT_SELECTED</code> or
+<code>NOT_APPROVED</code>, and so is any candidate that no longer matches the one shown
+here. The config is this run's own, with <code>local_consensus.mode: apply</code> and a new
 <code>output.outdir</code>.</p>
 <p><button id="dl" type="button">Download apply config</button> <span id="msg" class="sub"></span></p>
 <pre id="cfg" class="cfg"></pre>
 <script>
 const TPL = {tpl}, NAME = {name};
-const PH = {json.dumps(_PLACEHOLDER)};
-function picked() {{ return [...document.querySelectorAll('.pick:checked')].map(x => x.value); }}
+const PH = {json.dumps(_PLACEHOLDER)}, PH_IDS = {json.dumps(_IDS_PLACEHOLDER)};
 function render() {{
-  const g = picked(), btn = document.getElementById('dl'), msg = document.getElementById('msg');
-  btn.disabled = g.length === 0;
-  msg.textContent = g.length ? g.length + ' gene(s): ' + g.join(', ')
-    : 'Tick at least one gene. An empty apply_genes would apply every candidate that passes the gates.';
-  document.getElementById('cfg').textContent = TPL.replace(PH, '[' + g.join(', ') + ']');
+  const p = [...document.querySelectorAll('.pick:checked')];
+  const g = [...new Set(p.map(x => x.dataset.gene))];
+  const btn = document.getElementById('dl'), msg = document.getElementById('msg');
+  btn.disabled = p.length === 0;
+  msg.textContent = p.length ? p.length + ' candidate(s): ' + g.join(', ')
+    : 'Tick at least one candidate.';
+  document.getElementById('cfg').textContent = TPL.replace(PH, '[' + g.join(', ') + ']')
+    .replace(PH_IDS, '[' + p.map(x => x.value).join(', ') + ']');
 }}
 document.querySelectorAll('.pick').forEach(x => x.addEventListener('change', render));
 document.getElementById('dl').addEventListener('click', () => {{
@@ -439,12 +467,21 @@ render();
     title = f"MitoCurator — {safe_get(config, ['project', 'name'], root.name)}"
     organism = safe_get(config, ["project", "organism"], "") or ""
     banner = ""
-    if warn_splice or warn_neigh:
+    if warn_splice or warn_neigh or warn_length:
         banner = ("<div class='banner'><b>Read before applying:</b> "
                   + (f"misplaced splice in {', '.join(sorted(warn_splice))}. " if warn_splice else "")
                   + (f"the splice changes a neighbouring gene in {', '.join(sorted(warn_neigh))}. "
                      if warn_neigh else "")
+                  + (f"possible duplication (inserts more than it removes) in "
+                     f"{', '.join(sorted(warn_length))}. " if warn_length else "")
                   + "Details in the candidate table.</div>")
+    # Diagnoses of the whole molecule (no gene of their own, so no row in the table).
+    for a in molecule:
+        ev = a.get("evidence") or {}
+        genes = ev.get("genes_with_internal_stops") or {}
+        banner += (f"<div class='banner'><b>{E(a.get('problem') or '')}</b>"
+                   + (f" ({E(', '.join(sorted(genes)))})" if genes else "")
+                   + f": {E(str(ev.get('reading') or ''))}</div>")
     no_ref = "" if prov else ("<div class='banner'>No <code>input.reference_gb</code>: every "
                               "reference-based step was skipped.</div>")
 

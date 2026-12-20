@@ -143,7 +143,8 @@ def run(root, case, mode, no_reads_path):
               "input": {"mitogenome": str(asm_gb), "reference_gb": str(ref_gb)},
               "output": {"outdir": str(out)},
               "reads": {"hifi": str(reads), "technology": "hifi"},
-              "local_consensus": {"flank_bp": 200, "threads": 4, "consensus_candidate": mode}}
+              "local_consensus": {"apply_genes": "all", "apply_without_review": True,
+                        "flank_bp": 200, "threads": 4, "consensus_candidate": mode}}
     real = lc._extract_reads_from_bam
     if no_reads_path:
         lc._extract_reads_from_bam = lambda bam, ref, fa: 0

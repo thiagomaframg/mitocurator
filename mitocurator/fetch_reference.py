@@ -35,7 +35,6 @@ import io
 import json
 import os
 import time
-import warnings
 from datetime import datetime
 from pathlib import Path
 
@@ -43,6 +42,7 @@ from Bio import Entrez, SeqIO
 from Bio.Seq import Seq
 
 from .refinement import EXPECTED_GENE_SET, _normalize_token
+from .utils import PARTIAL_STOPS, coding_nt
 
 _PCGS = set(EXPECTED_GENE_SET["CDS"])
 _MAX_CANDIDATES = 10
@@ -117,9 +117,15 @@ def cds_check(rec, fallback_code: int | None) -> list[str]:
         if code is None:
             problems.append(f"{gene} has no transl_table")
             continue
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            aa = str(Seq(str(f.extract(rec.seq))).translate(table=int(code))).rstrip("*")
+        nt = coding_nt(f, rec.seq)
+        tail = nt[len(nt) - len(nt) % 3:]
+        aa = str(Seq(nt[:len(nt) - len(tail)]).translate(table=int(code)))
+        # One stop ends a CDS; a second one before it is inside the annotated span.
+        aa = aa[:-1] if aa.endswith("*") and not tail else aa
+        # A length that is not a multiple of three is only the truncated stop T/TA.
+        if tail and tail not in PARTIAL_STOPS:
+            problems.append(f"{gene} length not a multiple of three")
+            continue
         if "*" in aa:
             problems.append(f"{gene} {aa.count('*')} internal stop(s) (code {code})")
             continue

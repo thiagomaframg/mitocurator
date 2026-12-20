@@ -129,7 +129,8 @@ def check_run(tmp: Path):
         "output": {"outdir": str(tmp / "out")},
         "reads": {"technology": "hifi", "hifi": str(tmp / "reads.fastq")},
         "mitfi": {"enabled": False},
-        "local_consensus": {"enabled": True, "mode": "apply", "threads": 4},
+        "local_consensus": {"apply_genes": "all", "apply_without_review": True,
+                        "enabled": True, "mode": "apply", "threads": 4},
         "final_molecule": {"enabled": True},
     }
     (tmp / "config.yaml").write_text(yaml.safe_dump(config))

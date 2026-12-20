@@ -14,9 +14,9 @@
 #     re-annotation step is skipped with a warning.
 #   - polish.assembly_fasta, polish.hifi.reads, polish.illumina.r1/r2 — their
 #     absence is what keeps the optional polish step from running.
-#   - local_consensus.apply_genes — the per-gene approval list for apply mode.
-#     Its absence IS the default behaviour (every candidate that passes the
-#     gates); any value here would silently restrict every run to those genes.
+#   - local_consensus.apply_genes, approved_candidates — what apply may write.
+#     Their absence makes apply refuse to run; a value here would approve genes
+#     or candidates nobody listed.
 #
 # Every value here is documented, with the measurement behind it, in
 # docs/configuration.md.
@@ -100,6 +100,7 @@ gene_qc:
 local_consensus:
   enabled: true
   mode: suggest                   # diagnose | suggest | apply
+  apply_without_review: false     # apply without approved_candidates (benchmarks)
   flank_bp: 200
   min_mq: 20
   min_depth: 5

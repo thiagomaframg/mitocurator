@@ -9,10 +9,17 @@ def check_tools(config: dict, outdir: Path):
     rows = []
     tools = config.get("tools", {}) or {}
 
+    # What this config's run actually calls; the rest is only reported.
+    optional = {"blastp", "seqkit", "arwen"}
+    if not safe_get(config, ["polish", "enabled"], False):
+        optional.add("bcftools")
+    if safe_get(config, ["local_consensus", "consensus_candidate"], "off") == "off":
+        optional.add("racon")
+
     for t in BASIC_TOOLS:
         configured = tools.get(t, t)
         path = which_or_path(configured)
-        status = "OK" if path else "MISSING"
+        status = "OK" if path else "MISSING (optional)" if t in optional else "MISSING"
         rows.append([t, status, configured, path or "."])
 
     mf = tools.get("mitofinder", {}) or {}

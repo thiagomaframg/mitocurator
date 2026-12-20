@@ -38,7 +38,9 @@ the reads:
   4. OVERRUN — a gene without a complete stop (it ends in a sense codon) and an
                annotation that runs 15 nt into the spacer. The candidate trims to
                the reference boundary; there is no stop to lose.
-               Expected: APPLIED by ruler [a], in the approving direction.
+               Both rulers approve it, but the new CDS would have no stop codon
+               and no T/TA before an RNA: COORD_SHIFT refuses such an end.
+               Expected: REJECTED_INVALID_ENDS, annotation kept.
   5. STOPSUB — exact annotation ending in TAA, but the assembly carries one
                substitution that makes an internal stop. The candidate from the
                reads may end at the last sense codon, without the TAA: same sense
@@ -212,7 +214,8 @@ def main():
         "input":   {"mitogenome": str(asm_gb), "reference_gb": str(ref_gb)},
         "output":  {"outdir": str(tmp)},
         "reads":   {"hifi": str(reads_fq), "technology": "hifi"},
-        "local_consensus": {"flank_bp": 200, "min_mq": 20, "min_depth": 5,
+        "local_consensus": {"apply_genes": "all", "apply_without_review": True,
+                        "flank_bp": 200, "min_mq": 20, "min_depth": 5,
                             "maj_freq": 0.70, "threads": 8},
     }
     entries = repair_cds_local_consensus(config, record, problems, tmp, mode="apply")
@@ -223,7 +226,7 @@ def main():
         "TRUNC":   ("APPLIED",                        None),
         "NUMT":    ("REJECTED_WORSE_THAN_ANNOTATION", "worse_by_reference"),
         "REFCUT":  ("REJECTED_WORSE_THAN_ANNOTATION", "drops_terminal_stop"),
-        "OVERRUN": ("APPLIED",                        None),
+        "OVERRUN": ("REJECTED_INVALID_ENDS",          "invalid_ends"),
         "STOPSUB": ("APPLIED",                        None),
     }
 
@@ -237,7 +240,7 @@ def main():
         ai, ac = ev.get("annotated_protein_identity_pct"), ev.get("annotated_protein_coverage_pct")
         ci, cc = ev.get("ref_protein_identity_pct"), ev.get("ref_protein_coverage_pct")
         ok_action = e["action"] == want
-        ok_ruler = ruler is None or ev.get(ruler) is True
+        ok_ruler = ruler is None or bool(ev.get(ruler))
         print(f"{'OK  ' if (ok_action and ok_ruler) else 'FAIL'} {gene:8s} {e['action']:31s} "
               f"annotation {ai}% / {ac}% (stop {ev.get('annotated_terminal_stop')})  →  "
               f"candidate {ci}% / {cc}%  "
@@ -250,7 +253,7 @@ def main():
     # Refused genes have to stay intact in the molecule, not only in the audit log.
     written = {f.qualifiers["gene"][0]: len(f.extract(record.seq))
                for f in record.features if f.type == "CDS"}
-    for gene in ("NUMT", "REFCUT"):
+    for gene in ("NUMT", "REFCUT", "OVERRUN"):
         expected_nt = asm_coords[gene][1] - asm_coords[gene][0]
         if written.get(gene) != expected_nt:
             failures.append(f"{gene}: the molecule ended with {written.get(gene)} nt, "

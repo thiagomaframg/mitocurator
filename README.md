@@ -118,9 +118,10 @@ more than half of the reads at every changed site carry it. See
 | `suggest` *(default)* | Writes candidate FASTAs + audit log. **The GenBank sequence is untouched.** |
 | `apply` | Applies accepted candidates and writes `repaired.gb`, which feeds the downstream steps. |
 
-In `apply`, `local_consensus.apply_genes` is the list of genes you accepted; without it
-every candidate that passes the gates is written. A gene left off the list is still built
-and logged, as `NOT_SELECTED`.
+`apply` writes only what you reviewed: `local_consensus.apply_genes` (a list of genes, or
+`all`) and `local_consensus.approved_candidates`, the ids of the candidates you accepted.
+The `report.html` of a `suggest` run writes both into an apply config. Anything else is
+still built and logged, as `NOT_SELECTED` or `NOT_APPROVED`.
 
 The intended loop is **suggest → review the audit log → apply**:
 
@@ -134,8 +135,8 @@ python -m mitocurator.cli run --config config.yaml      # local_consensus.mode: 
 #   05_local_consensus/summary.tsv             tabular overview
 #   05_local_consensus/<GENE>/*_candidate.fa   the proposed sequences
 
-# 2. apply what you accepted
-python -m mitocurator.cli run --config config.yaml      # local_consensus.mode: apply
+# 2. apply what you accepted, with the config downloaded from report.html
+python -m mitocurator.cli run --config config_apply.yaml
 ```
 
 ## What it refuses to do
@@ -148,6 +149,7 @@ numbers that caused it:
 |---|---|
 | `REJECTED_STOPS_REMAIN` | The candidate still translates with internal stop codons. |
 | `REJECTED_WORSE_THAN_ANNOTATION` | Measured against the same reference protein, the candidate's identity is lower than that of the CDS it would replace, or its coverage further from 100% — or it shortens the annotation and discards the stop codon the annotation had. |
+| `REJECTED_INVALID_ENDS` | `COORD_SHIFT` only: the new boundaries would leave the CDS without a start codon of the genetic code, or without a stop codon or truncated `T`/`TA` stop. The annotation is kept. |
 | `REJECTED_LOW_IDENTITY` | Protein identity against the reference below `min_identity_pct`. |
 | `REJECTED_HIGH_N` | Ambiguous positions above `max_n_fraction`. |
 | `REJECTED_NO_BOUNDARY_FIT` | No start/stop boundary fits within the search window. |
@@ -354,9 +356,18 @@ pre-repair state, which is what you want while reviewing candidates.
   assembly and the reads. PacBio CLR is untested. The racon candidate did not meet
   the acceptance criteria of a test on species not used to design it
   ([`benchmark/e6_case.sh`](benchmark/e6_case.sh)), so it stays off by default.
-- Polishing the raw assembly is a separate step: after `polish`, the polished FASTA has
-  to be re-annotated before `run` can continue from it.
+- Polishing the raw assembly is a separate step: with `polish.enabled`, `run` stops after
+  it, since the polished FASTA has to be re-annotated first.
+- Reads of one technology per run.
 - Pre-release software under active development. Interfaces and defaults may change.
+
+## Tests
+
+With the tools of `environment.yml` on the `PATH`:
+
+```bash
+python tests/run_all.py
+```
 
 ## Origin and citation
 

@@ -8,6 +8,7 @@
 #      its Python 2.7 env), FRACTION (default 0.10), SEED (default 11), THREADS (8).
 set -euo pipefail
 out=$1 truth=$2 ref=$3 code=$4; shift 4
+mkdir -p "$out" && out=$(cd "$out" && pwd)   # the script changes directory below
 fraction=${FRACTION:-0.10} seed=${SEED:-11} threads=${THREADS:-8}
 mkdir -p "$out"/{refs,sra,reads,annot_V}
 
@@ -18,6 +19,13 @@ for acc in "$truth" "$ref"; do
 done
 
 reads=$out/reads/subsample_s${seed}.fastq.gz
+params="fraction=$fraction seed=$seed runs=$*"
+if [ -s "$reads" ] && [ -s "$reads.params" ] && [ "$(cat "$reads.params")" != "$params" ]; then
+  echo "$reads was made with $(cat "$reads.params"), not $params: remove it or use another outdir" >&2
+  exit 1
+elif [ -s "$reads" ] && [ ! -s "$reads.params" ]; then
+  echo "WARNING: $reads has no record of its fraction and runs; reused as it is" >&2
+fi
 if [ ! -s "$reads" ]; then
   for run in "$@"; do
     prefetch "$run" --max-size u -O "$out/sra" > "$out/sra/prefetch_$run.log" 2>&1
@@ -25,6 +33,7 @@ if [ ! -s "$reads" ]; then
       "$out/sra/$run/$run.sra" 2> "$out/reads/fqd_$run.log"
   done | seqtk sample -s "$seed" - "$fraction" | gzip -1 > "$reads.part"
   mv "$reads.part" "$reads"
+  echo "$params" > "$reads.params"
   rm -rf "$out/reads/tmp"
 fi
 { fasterq-dump --version 2>&1 | grep -m1 . || true; seqtk 2>&1 | grep Version || true; } > "$out/reads/versions.txt"

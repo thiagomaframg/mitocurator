@@ -7,7 +7,8 @@ name = "mitocurator"
 version = "0.1.0-dev"
 requires-python = ">=3.11"
 license = { text = "MIT" }
-dependencies = ["biopython", "pandas", "pyyaml", "pysam"]
+# 1.87: PairwiseAligner.end_deletion_score (local consensus and report) is missing in 1.83.
+dependencies = ["biopython>=1.87", "pandas", "pyyaml", "pysam"]
 
 [project.scripts]
 mitocurator = "mitocurator.cli:main"

@@ -46,13 +46,13 @@ anchor = tmp / "anchor.fa"
 anchor.write_text(f">anchor\n{gene}\n")
 
 mixed = reads("G" * 18 + "A" * 12, "G" * 15 + "A" * 5 + "C" * 5 + "T" * 5)
-cons, _cmd, _n, sites = _mafft_consensus(mixed, anchor, tmp, 2, 0.5, 0.70, 5, 500)
+cons, _cmd, _n, sites, _unsupported = _mafft_consensus(mixed, anchor, tmp, 2, 0.5, 0.70, 5, 500)
 check("both columns are N", (cons[SPLIT], cons[NOISE]), ("N", "N"))
 check("one heteroplasmic site", [s["consensus_pos"] for s in sites], [SPLIT])
 check("its base counts", sites[0]["base_counts"] if sites else None, {"G": 18, "A": 12})
 
 clean = reads("G" * 30, "G" * 30)
-cons, _cmd, _n, sites = _mafft_consensus(clean, anchor, tmp, 2, 0.5, 0.70, 5, 500)
+cons, _cmd, _n, sites, _unsupported = _mafft_consensus(clean, anchor, tmp, 2, 0.5, 0.70, 5, 500)
 check("clean reads: consensus is the gene", cons == gene, True)
 check("clean reads: no site", sites, [])
 

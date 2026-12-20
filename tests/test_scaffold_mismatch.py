@@ -136,7 +136,8 @@ def run_case(tmp: Path, label: str, assembly: str, coords: dict,
         "input":   {"mitogenome": str(asm_gb), "reference_gb": str(ref_gb)},
         "output":  {"outdir": str(d)},
         "reads":   {"hifi": str(reads_fq), "technology": "hifi"},
-        "local_consensus": {"flank_bp": 200, "min_mq": 20, "min_depth": 5,
+        "local_consensus": {"apply_genes": "all", "apply_without_review": True,
+                        "flank_bp": 200, "min_mq": 20, "min_depth": 5,
                             "maj_freq": 0.70, "threads": 8},
     }
     entries = repair_cds_local_consensus(config, record, problems, d, mode="apply")

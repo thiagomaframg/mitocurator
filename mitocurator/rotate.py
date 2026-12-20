@@ -1,7 +1,8 @@
 from __future__ import annotations
 from pathlib import Path
 from Bio.SeqRecord import SeqRecord
-from Bio.SeqFeature import FeatureLocation, CompoundLocation
+from Bio.SeqFeature import (AfterPosition, BeforePosition, CompoundLocation,
+                            FeatureLocation)
 from .io import read_record, write_record, feature_name, normalize_gene_name
 from .local_consensus import _load_ref_proteins
 from .utils import (ANCHOR_MIN_COV, ANCHOR_TBLASTN_EVALUE, _run_tblastn, ensure_dir,
@@ -35,15 +36,19 @@ def remap_feature_simple(feat, cut0: int, n: int):
     # Parts stay in biological order (5'→3' of the transcript), which on the −
     # strand runs from the highest coordinate to the lowest.
     parts = []
+    def at(old, pos):
+        # < and > say the feature is partial there: the new position keeps the mark.
+        return type(old)(pos) if isinstance(old, (BeforePosition, AfterPosition)) else pos
+
     for p in feat.location.parts:
         s = remap_pos(int(p.start), cut0, n)
         e = s + (int(p.end) - int(p.start))
         if e <= n:
-            pieces = [FeatureLocation(s, e, strand=p.strand)]
+            pieces = [FeatureLocation(at(p.start, s), at(p.end, e), strand=p.strand)]
         else:
             # A parte cruza a nova origem.
-            pieces = [FeatureLocation(s, n, strand=p.strand),
-                      FeatureLocation(0, e - n, strand=p.strand)]
+            pieces = [FeatureLocation(at(p.start, s), n, strand=p.strand),
+                      FeatureLocation(0, at(p.end, e - n), strand=p.strand)]
             if p.strand == -1:
                 pieces.reverse()
         for q in pieces:
@@ -56,7 +61,9 @@ def remap_feature_simple(feat, cut0: int, n: int):
             else:
                 parts.append(q)
     new_feat = feat
-    new_feat.location = parts[0] if len(parts) == 1 else CompoundLocation(parts)
+    operator = getattr(feat.location, "operator", "join")
+    new_feat.location = (parts[0] if len(parts) == 1
+                         else CompoundLocation(parts, operator=operator))
     return new_feat
 
 def _remapped_record(rec, cut0: int, suffix: str, note: str):
@@ -194,6 +201,10 @@ def move_origin_off_split_genes(config: dict, input_gb: Path, outdir: Path) -> P
     return out_gb
 
 def rotate_to_gene(config: dict, outdir: Path):
+    topology = str(safe_get(config, ["project", "topology"], "circular"))
+    if topology != "circular":
+        # Rotating a linear molecule joins its two ends into a false junction.
+        raise RuntimeError(f"Rotation needs a circular molecule (project.topology = {topology}).")
     ensure_dir(outdir)
     mitogenome = config["input"]["mitogenome"]
     gene = config["project"]["rotate_to"]

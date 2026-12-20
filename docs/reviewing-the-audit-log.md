@@ -296,14 +296,18 @@ Evaluated in this order; the first one that matches wins:
 | | |
 |---|---|
 | `REJECTED_STOPS_REMAIN` | the candidate still translates with internal stops |
+| `REJECTED_LOW_COVERAGE` | inside the candidate, `evidence.unsupported_nt` bases of the assembly have fewer than `min_depth` reads with a base — the consensus writes `N` there rather than a deletion |
 | `REJECTED_HIGH_N` | `consensus_n_fraction` above `max_n_fraction` |
 | `REJECTED_LOW_IDENTITY` | `ref_protein_identity_pct` below `min_identity_pct` |
 | `REJECTED_NO_ANCHOR_IN_ASSEMBLY` | valid candidate, no place in the assembly to put it |
 | `REJECTED_ANCHOR_ON_OTHER_GENE` | the anchor lies on another gene's CDS (`other_cds_fraction` above 0.5): a paralog, usually because the gene is absent from the assembly |
 | `REJECTED_WORSE_THAN_ANNOTATION` | the candidate is worse than the CDS it would replace — see below |
+| `REJECTED_INVALID_ENDS` | `COORD_SHIFT` only: `evidence.invalid_ends` names the end without a start codon (`5'`) or without a stop or truncated `T`/`TA` (`3'`). The boundaries come from reference homology, so a CDS that does not begin and end like a gene does not replace the annotation |
+| `REJECTED_BREAKS_NEIGHBOUR` | `apply` only: the splice would give another CDS a new internal stop, a lost stop codon or a shifted frame, or leave a CDS or RNA with no bases — `evidence.neighbour_regression` says which. In `suggest` the same finding is recorded and the candidate stays `SUGGEST` |
 | `REJECTED_CROSSES_ORIGIN` | the gene runs past the end of the linear sequence and no shorter window fits inside it |
 | `REJECTED_READS_DISAGREE` | racon candidates only (`consensus_candidate`): somewhere the candidate differs from the molecule, half of the reads or fewer are on its side — `evidence.read_support` has the counts |
-| `NOT_SELECTED` | `apply` mode with an `apply_genes` list, and this gene is not on it |
+| `NOT_SELECTED` | `apply` mode, and this gene is not in `apply_genes` |
+| `NOT_APPROVED` | `apply` mode, and this candidate's `candidate_id` is not in `approved_candidates` |
 | `APPLIED` | passed everything, and the mode is `apply` |
 | `SUGGEST` | passed everything, and the mode is `suggest` |
 
@@ -538,24 +542,21 @@ rejection is right, but the reason to record is the cutoff, not the boundary.
 
 ## From suggest to apply
 
-Switching the mode and changing nothing else is all or nothing: every candidate
-that passes the gates in that run is written to `repaired.gb`. So the mode alone
-means "I accept all of the candidates marked `SUGGEST`".
-
-`local_consensus.apply_genes` is the alternative, and the usual one after a real
-review: list the genes you accepted and only those are written.
+`apply` has to be told what was reviewed: `local_consensus.apply_genes` (a list,
+or `all`) and `local_consensus.approved_candidates`, the `candidate_id` of each
+candidate you accepted. The `report.html` of the `suggest` run writes both.
 
 ```yaml
 local_consensus:
   mode: apply
   apply_genes: [ND4, ND2]
+  approved_candidates: [c3f2a9c1b44de0a17, c9a0b51e2d7c4f860]
 ```
 
-Absent or empty, the list means every candidate — the all-or-nothing behaviour
-above. A gene left off is still built, still measured and still logged, with
-`action: NOT_SELECTED` and its candidate FASTA on disk, so the decision not to
-apply it is in the record like any other, and a later run can add it to the list
-without redoing the review.
+A gene left off is logged as `NOT_SELECTED`, a candidate that is not the reviewed
+one as `NOT_APPROVED`; both are still built, measured and written to disk, so the
+decision not to apply them is in the record like any other. See
+[configuration](configuration.md) for `apply_without_review`.
 
 What the list does **not** do is make a bad candidate good. When a candidate is
 rejected on its merits rather than on your judgement, change the evidence or the

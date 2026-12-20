@@ -69,9 +69,9 @@ existing directory with `mitocurator report --config <config>`.
   CDS, whose application changes nothing. None of these changes a verdict.
 - **Apply config.** In a `suggest` run each SUGGEST candidate has a checkbox, and
   the page writes this run's config with `local_consensus.mode: apply`,
-  `apply_genes` set to the genes ticked and `output.outdir` ending in
-  `_apply_output`. With nothing ticked it writes nothing, because an empty
-  `apply_genes` means every candidate that passes the gates.
+  `apply_genes` and `approved_candidates` set to what was ticked, and
+  `output.outdir` ending in `_apply_output`. With nothing ticked it writes
+  nothing.
 - **Evidence per gene**: the read counts at each filter, and the global protein
   alignment (BLOSUM62) of the annotated CDS and of the candidate against the
   reference protein, differences highlighted.
@@ -89,12 +89,14 @@ One row per external tool, written before anything else runs.
 | Column | |
 |---|---|
 | `tool` | `minimap2`, `samtools`, `bcftools`, `blastn`, `tblastn`, `blastp`, `mafft`, `seqkit`, `arwen`, `racon`, plus MitoFinder when `tools.mitofinder.enabled` |
-| `status` | `OK`, `MISSING`, `CHECK`, `UNKNOWN` |
+| `status` | `OK`, `MISSING`, `MISSING (optional)`, `CHECK`, `UNKNOWN` |
 | `configured` | what the config asked for (a bare name means "find it on `PATH`") |
 | `resolved_or_detail` | the path it resolved to |
 
 A `MISSING` here is not fatal by itself — the step that needs that tool is the
-one that fails. `arwen` is expected to be missing on most installs.
+one that fails. `MISSING (optional)` marks a tool this config does not call:
+`arwen`, `blastp` and `seqkit`, `bcftools` without polishing and `racon` without
+`consensus_candidate`.
 
 ## 02_rotation
 
@@ -161,8 +163,9 @@ is the input to everything downstream.
   scan — which is not the same as right, see below. Which flank pair matched goes
   into the feature's `inference` qualifier in the GenBank, not into this TSV.
 - **`rrna_trimmed.tsv`** — each rRNA end pulled back to the boundary of the tRNA it
-  ran into: old and new coordinates, nt removed and the tRNA. Header only when no
-  rRNA was changed.
+  ran into: old and new coordinates, nt removed, the tRNA and the `action`
+  (`TRIMMED`, or `REVIEW_OPPOSITE_STRAND` for an overlap with a tRNA of the other
+  strand, which is listed and left as it is). Header only when there is no such end.
 - **`missing_gene_candidates.tsv`** — for each gene with no CDS in the
   annotation, the ORFs that could be it: coordinates, length, frame, internal
   stop count, the flanking features, and a `decision_hint`

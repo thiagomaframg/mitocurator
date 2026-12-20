@@ -3,7 +3,8 @@
 
 One row per CDS of V: the injected defects plus every untouched gene (false signal /
 false repair). Sequence-level criterion: a gene counts as restored when V's gene span
-reappears exactly in the final molecule (circular, either strand). An N the run left at
+reappears exactly in the final molecule, at its own locus (circular, either strand).
+An N the run left at
 a site its audit lists as heteroplasmic (evidence.heteroplasmic_sites) is not an error
 when V's base there is one of the site's two alleles: the span is compared with that
 base as N, and het_sites_masked counts them. The identity of the annotated CDS is
@@ -75,16 +76,26 @@ def het_masked_span(span: str, s0: int, v: str, entries) -> tuple[str, int]:
     return "".join(masked), n
 
 
-def same_cds_tstop(nt: str, truths: set) -> bool:
+def same_cds_tstop(nt: str, truths: set, code: int | None = None) -> bool:
     """CDS equal to a truth CDS once both follow the T/TA convention: an output that
-    ends in an incomplete stop T/TA matches a truth that goes on from it to a full stop
-    codon, or one that ends just before it. Any other difference stays a difference."""
+    ends in an incomplete stop T/TA matches a truth that goes on from it, by at most
+    14 nt, to the first full stop codon in frame, or one that ends just before it.
+    Any other difference stays a difference. Without `code` only the length is checked."""
     if nt in truths:
         return True
     k = len(nt) % 3
     if not ((k == 1 and nt.endswith("T")) or (k == 2 and nt.endswith("TA"))):
         return False
-    return any(t.startswith(nt) or t == nt[:-k] for t in truths)
+
+    def extends(t: str) -> bool:
+        if not t.startswith(nt) or len(t) - len(nt) > 14:
+            return False
+        if code is None:
+            return True
+        tail = str(Seq(t[len(nt) - k:]).translate(table=code))
+        return (len(t) - len(nt) + k) % 3 == 0 and tail.find("*") == len(tail) - 1
+
+    return any(t == nt[:-k] or extends(t) for t in truths)
 
 
 def output_cds(gb: Path, code: int):
@@ -104,14 +115,17 @@ def load_name(f):
     return norm(f.qualifiers.get("gene", f.qualifiers.get("product", ["?"]))[0])
 
 
-def edits_vs_truth(v: str, mol: str):
-    """Edit script of the final molecule against V, in V coordinates.
+def align_to_truth(v: str, mol: str):
+    """(off, molecule, ops): the molecule on V's strand starting at an anchor that V
+    holds at off, and the edit script against V rotated to start there too, in the
+    coordinates of that rotated V. None without an anchor.
 
-    The molecule is first put on V's strand and origin with an exact 50-mer anchor
-    that occurs once in V and once in the molecule (both strands, circular): an
-    anchor inside a tandem repeat would put the origin on the wrong copy. dnadiff
-    was dropped because it splits the alignment inside the repetitive control
-    region and hides indels at the breakpoints.
+    The anchor is an exact 50-mer that occurs once in V and once in the molecule
+    (both strands, circular): an anchor inside a tandem repeat would put the origin
+    on the wrong copy. Both sequences are cut there, so an indel before the anchor
+    in V does not move the origin. dnadiff was dropped because it splits the
+    alignment inside the repetitive control region and hides indels at the
+    breakpoints.
     """
     def count(s, k):
         ss = s + s[:len(k) - 1]
@@ -129,20 +143,51 @@ def edits_vs_truth(v: str, mol: str):
         for m in (mol, rc(mol)):
             i = (m + m).find(anchor)
             if i >= 0:
-                start = (i - off) % len(m)
-                rot = m[start:] + m[:start]
-                ops = difflib.SequenceMatcher(None, v, rot, autojunk=False).get_opcodes()
-                return [(op, i1, i2, rot[j1:j2]) for op, i1, i2, j1, j2 in ops if op != "equal"]
+                rot = m[i % len(m):] + m[:i % len(m)]
+                ops = difflib.SequenceMatcher(None, v[off:] + v[:off], rot,
+                                              autojunk=False).get_opcodes()
+                return off, rot, [(op, i1, i2, rot[j1:j2])
+                                  for op, i1, i2, j1, j2 in ops if op != "equal"]
     return None
+
+
+def edits_vs_truth(v: str, mol: str):
+    """Edit script of the molecule against V, in V coordinates; None without an anchor."""
+    aligned = align_to_truth(v, mol)
+    if aligned is None:
+        return None
+    off, _, ops = aligned
+    edits = []
+    for op, i1, i2, alt in ops:
+        a = i1 + off - (len(v) if i1 + off > len(v) else 0)
+        b = a + (i2 - i1)
+        if b <= len(v):
+            edits.append((op, a, b, alt))
+        else:  # across V's origin
+            edits += [(op, a, len(v), alt), ("delete", 0, b - len(v), "")]
+    return sorted(edits, key=lambda x: x[1])
+
+
+def at_locus(sub: str, s0: int, aligned, n: int) -> bool:
+    """True if the molecule holds sub where V's position s0 falls in it: a copy
+    elsewhere (duplicated or misassembled stretch) does not restore the gene."""
+    off, rot, ops = aligned
+    a = (s0 - off) % n
+    # An indel in a repeat that reaches the gene start can be placed before it or
+    # across it: both placements are the same molecule, so both offsets are tried.
+    shifts = {sum(len(alt) - (i2 - i1) for _, i1, i2, alt in ops if before(i1, i2))
+              for before in (lambda i1, i2: i2 <= a, lambda i1, i2: i1 <= a, lambda i1, i2: i1 < a)}
+    return any((rot + rot)[(a + d) % len(rot):][:len(sub)] == sub for d in shifts)
 
 
 def edits_outside(edits, windows):
     """Edited V bases (or insertion points) that fall outside every window."""
     n = 0
     for op, i1, i2, alt in edits:
-        span = range(i1, i2) if i2 > i1 else [i1]
-        n += sum(1 for p in span if not any(a <= p < b for a, b in windows)) + \
-            (len(alt) if op == "insert" and not any(a <= i1 < b for a, b in windows) else 0)
+        if op == "insert":  # no base of V is edited: the inserted ones count
+            n += 0 if any(a <= i1 < b for a, b in windows) else len(alt)
+        else:
+            n += sum(1 for p in range(i1, i2) if not any(a <= p < b for a, b in windows))
     return n
 
 
@@ -167,6 +212,13 @@ def main():
     audit = [json.loads(line) for line in open(audit_path)] if audit_path.exists() else []
     mol, out_cds = output_cds(a.run_dir / "07_final_molecule" / "final_molecule.gb", a.genetic_code)
 
+    aligned = align_to_truth(v, mol)
+
+    def restored_in(span, s0):
+        if aligned is None:  # no anchor, so no locus: anywhere in the molecule
+            return in_circular(span, mol)
+        return at_locus(span, s0, aligned, len(v))
+
     rows, windows = [], []
     for g, (pos, strand, s0, e0) in sorted(annots[0][1].items()):
         d = key[key.gene == g]
@@ -182,11 +234,11 @@ def main():
         # A candidate refused for its N content is logged without its sequence.
         cand_hit = find_in_v(cand["sequence_nt"].upper(), v) if cand and cand["sequence_nt"] else None
         nt, stops = out_cds.get(g, (None, None))
-        restored = in_circular(span, mol)
+        restored = restored_in(span, s0)
         n_het = 0
         if not restored:
             masked, n_het = het_masked_span(span, s0, v, entries)
-            restored = n_het > 0 and in_circular(masked, mol)
+            restored = n_het > 0 and restored_in(masked, s0)
             n_het = n_het if restored else 0
         row = {
             "label": a.label, "gene": g,
@@ -207,7 +259,7 @@ def main():
             "out_cds_len": len(nt) if nt else "-",
             "out_internal_stops": stops if nt else "-",
             "out_cds_identical_V": nt in v_cds if nt else False,
-            "out_cds_identical_V_tstop": same_cds_tstop(nt, v_cds) if nt else False,
+            "out_cds_identical_V_tstop": same_cds_tstop(nt, v_cds, a.genetic_code) if nt else False,
             "gene_span_restored": restored,
             "het_sites_masked": n_het,
         }

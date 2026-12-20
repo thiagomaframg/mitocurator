@@ -11,7 +11,8 @@ from Bio.Seq import Seq
 from Bio.SeqFeature import CompoundLocation, FeatureLocation, SeqFeature
 
 from .io import read_record, write_record, feature_name
-from .utils import (ANCHOR_MIN_COV, ANCHOR_TBLASTN_EVALUE, best_hit_coverage,
+from .utils import (ANCHOR_MIN_COV, ANCHOR_TBLASTN_EVALUE, best_hit_coverage, cds_table,
+                    coding_nt,
                     clamp_span_to_rna, ensure_dir, safe_get, stop_adjusted_span,
                     tblastn_cds_span)
 
@@ -499,12 +500,11 @@ def find_missing_cds_candidates(config, record, expected_gene_tsv, out_tsv):
         for cand in top_for_gene[:5]:
             internal, neglen, strand, frame, i, j, aa_len, term, gap = cand
             l = -neglen
-            if strand == "+":
-                start0 = (gap["start0"] + i) % len(record.seq)
-                end0 = (gap["start0"] + j) % len(record.seq)
-            else:
-                start0 = (gap["start0"] + i) % len(record.seq)
-                end0 = (gap["start0"] + j) % len(record.seq)
+            # Offsets on the reverse complement count from the gap's other end.
+            a, b = (i, j) if strand == "+" else (len(seq) - j, len(seq) - i)
+            # On a circle, a start greater than the end is an ORF across the origin.
+            start0 = (gap["start0"] + a) % len(record.seq)
+            end0 = (gap["start0"] + b - 1) % len(record.seq) + 1
             left, right = _context_features(record, min(start0, end0), max(start0, end0))
             context = f"gap_{gap['start0']+1}..{gap['end0']}|len={gap['length']}|AT={gap['at_content']}"
             rows.append({
@@ -536,9 +536,8 @@ def _load_ref_proteins(ref_gb: Path, genetic_code: int) -> dict[str, str]:
                 continue
             gene = _normalize_token(raw)
             try:
-                proteins[gene] = str(
-                    Seq(str(feat.extract(rec.seq)).upper()).translate(table=genetic_code, to_stop=False)
-                ).rstrip("*")
+                proteins[gene] = str(Seq(coding_nt(feat, rec.seq)).translate(
+                    table=cds_table(feat, genetic_code), to_stop=False)).rstrip("*")
             except Exception:
                 continue
     return proteins
@@ -602,7 +601,7 @@ def find_cds_refinement_candidates(config, record, problematic_features_tsv, out
         gene = _normalize_token(feat.qualifiers.get("gene", [feature_name(feat)])[0])
         start0, end0 = int(feat.location.start), int(feat.location.end)
         strand = feat.location.strand or 1
-        nt = str(feat.extract(record.seq)).upper()
+        nt = coding_nt(feat, record.seq)
         old_aa_len, old_internal, _ = _translate_stop_metrics(nt, code=code)
 
         if old_internal > 0:
@@ -778,7 +777,9 @@ def trim_rrna_ends_to_trnas(record, out_tsv: Path):
     The tRNA boundary comes from secondary structure (MiTFi/ARWEN); the rRNA one is
     approximate, and in mtDNA the rRNAs are released by cleavage of the tRNAs that
     flank them. So, in an end overlap, the tRNA prevails. A tRNA lying entirely
-    inside the rRNA is not an end: it stays as it is, for QC to see.
+    inside the rRNA is not an end: it stays as it is, for QC to see. A tRNA on the
+    other strand is not part of the same transcript and cleaves nothing: that
+    overlap is listed for review and nothing is moved.
     """
     rows = []
     trnas = [f for f in record.features
@@ -795,6 +796,10 @@ def trim_rrna_ends_to_trnas(record, out_tsv: Path):
                 new = (te, re_)
             else:
                 continue
+            if t.location.strand != r.location.strand:
+                rows.append((feature_name(r), rs + 1, re_, rs + 1, re_, 0, feature_name(t),
+                             ts + 1, te, "REVIEW_OPPOSITE_STRAND"))
+                continue
             # The `gene` feature that goes with the rRNA is pulled back with it.
             for g in record.features:
                 if (g.type == "gene" and len(g.location.parts) == 1
@@ -806,10 +811,11 @@ def trim_rrna_ends_to_trnas(record, out_tsv: Path):
                 f"MitoCurator: end trimmed to abut {feature_name(t)} "
                 f"(was {rs + 1}..{re_})")
             rows.append((feature_name(r), rs + 1, re_, new[0] + 1, new[1],
-                         (re_ - rs) - (new[1] - new[0]), feature_name(t), ts + 1, te))
+                         (re_ - rs) - (new[1] - new[0]), feature_name(t), ts + 1, te,
+                         "TRIMMED"))
     with open(out_tsv, "w", encoding="utf-8") as out:
         out.write("rrna\told_start\told_end\tnew_start\tnew_end\ttrimmed_nt\t"
-                  "trna\ttrna_start\ttrna_end\n")
+                  "trna\ttrna_start\ttrna_end\taction\n")
         for row in rows:
             out.write("\t".join(map(str, row)) + "\n")
     return rows

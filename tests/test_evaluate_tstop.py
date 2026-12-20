@@ -23,13 +23,18 @@ def check(label, got, want):
 
 body = "ATGGCCAAACTT"
 check("identical", same_cds_tstop(body + "TAA", {body + "TAA"}), True)
-check("T vs truth on to a full stop", same_cds_tstop(body + "T", {body + "TCAAGA"}), True)
+check("T vs truth on to a full stop", same_cds_tstop(body + "T", {body + "TCAAGA"}, 2), True)
 check("TA vs truth TAA", same_cds_tstop(body + "TA", {body + "TAA"}), True)
 check("T vs truth ending before it", same_cds_tstop(body + "T", {body}), True)
 check("missing full stop", same_cds_tstop(body, {body + "TAA"}), False)
 check("different body", same_cds_tstop("ATGGCCAAAGTT" + "T", {body + "TAA"}), False)
 check("two extra codons before the T", same_cds_tstop(body + "GGCAAAT", {body}), False)
 check("ends in A, not T/TA", same_cds_tstop(body + "A", {body + "AAA"}), False)
+check("8 nt on to the first stop", same_cds_tstop(body + "T", {body + "TTTGCCTAA"}, 5), True)
+check("14 nt on", same_cds_tstop(body + "T", {body + "TTTGCCGCCGCCTAA"}, 5), True)
+check("17 nt on", same_cds_tstop(body + "T", {body + "TTTGCCGCCGCCGCCTAA"}, 5), False)
+check("goes on past a stop", same_cds_tstop(body + "T", {body + "TAAGCCTAA"}, 5), False)
+check("no stop at the end", same_cds_tstop(body + "T", {body + "TTTGCC"}, 5), False)
 
 print(f"\n{'ALL OK' if not fails else f'{len(fails)} FAIL'}")
 sys.exit(1 if fails else 0)

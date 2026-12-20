@@ -74,9 +74,11 @@ cfg.write_text(yaml.safe_dump({"project": {"name": "x"},
                                "output": {"outdir": "/data/x_suggest_output"},
                                "local_consensus": {"mode": "suggest", "threads": 4}}))
 text = report._apply_config_text(cfg, Path("/data/x_suggest_output"))
-c = yaml.safe_load(text.replace(report._PLACEHOLDER, "[ND1, CYTB]"))
-check("apply config: mode, new outdir and the list in place of the placeholder",
-      c["local_consensus"] == {"mode": "apply", "threads": 4, "apply_genes": ["ND1", "CYTB"]}
+c = yaml.safe_load(text.replace(report._PLACEHOLDER, "[ND1, CYTB]")
+                   .replace(report._IDS_PLACEHOLDER, "[c1a, c2b]"))
+check("apply config: mode, new outdir and the lists in place of the placeholders",
+      c["local_consensus"] == {"mode": "apply", "threads": 4, "apply_genes": ["ND1", "CYTB"],
+                               "approved_candidates": ["c1a", "c2b"]}
       and c["output"]["outdir"] == "/data/x_apply_output",
       (c["local_consensus"], c["output"]["outdir"]))
 

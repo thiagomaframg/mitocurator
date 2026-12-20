@@ -85,8 +85,8 @@ def _trna_is_stop(feat) -> bool:
 
 def _trna_is_artifact(feat) -> bool:
     """True if this tRNA would be flagged TRNA_LENGTH_ARTIFACT by gene_qc (< 50 or > 200 nt)."""
-    length = int(feat.location.end) - int(feat.location.start)
-    return length < 50 or length > 200
+    # len() adds up the parts: end - start of a join() across the origin is the molecule.
+    return len(feat.location) < 50 or len(feat.location) > 200
 
 
 def _feature_score(feat) -> float | None:
@@ -149,8 +149,10 @@ def _parse_arwen_file(path: Path) -> dict[tuple[int, int, int], str]:
 def _attach_arwen_anticodons(record, source_gb) -> int:
     """Annotate ARWEN-derived tRNA features in *record* with qualifiers['anticodon'].
 
-    Matches raw ARWEN hits (sibling to *source_gb*) to tRNA features by exact
-    (start, end, strand). Returns the number of features annotated; a feature
+    Matches raw ARWEN hits (sibling to *source_gb*) to the tRNA features of
+    source_gb by exact (start, end, strand), and those to the features of *record*
+    by sequence: record may have been rotated or reverse-complemented since.
+    source_gb is therefore the annotator's GenBank, not a later copy. Returns the number of features annotated; a feature
     left unmatched (or if the .arwen file can't be found at all) simply has
     no 'anticodon' qualifier — callers must treat that as "unknown", not
     "no duplicate".
@@ -159,12 +161,19 @@ def _attach_arwen_anticodons(record, source_gb) -> int:
     if arwen_file is None:
         return 0
     lookup = _parse_arwen_file(arwen_file)
+    original = SeqIO.read(str(source_gb), 'genbank')
+    by_sequence: dict[str, str] = {}
+    for feat in original.features:
+        if feat.type != 'tRNA':
+            continue
+        key = (int(feat.location.start), int(feat.location.end), feat.location.strand)
+        if key in lookup:
+            by_sequence[str(feat.extract(original.seq)).upper()] = lookup[key]
     n_matched = 0
     for feat in record.features:
         if feat.type != 'tRNA':
             continue
-        key = (int(feat.location.start), int(feat.location.end), feat.location.strand)
-        anticodon = lookup.get(key)
+        anticodon = by_sequence.get(str(feat.extract(record.seq)).upper())
         if anticodon:
             feat.qualifiers['anticodon'] = [anticodon]
             n_matched += 1
@@ -272,13 +281,24 @@ def apply_mitfi_fallback(
     trnas_before = len(all_trnas)
     has_stop = any(_trna_is_stop(f) for f in all_trnas)
     below_expected = trnas_before < expected_trna_count
+    has_artifact = any(_trna_is_artifact(f) for f in all_trnas)
+    # The expected number made up with copies of one isoacceptor hides a missing one.
+    identities = [(f.qualifiers.get('product', [''])[0], f.qualifiers['anticodon'][0])
+                  for f in all_trnas if f.qualifiers.get('anticodon')]
+    distinct_short = (len(identities) > len(set(identities))
+                      and trnas_before - (len(identities) - len(set(identities)))
+                      < expected_trna_count)
 
-    triggered = has_stop or below_expected
+    triggered = has_stop or below_expected or has_artifact or distinct_short
     reasons = []
     if has_stop:
         reasons.append('tRNA-Stop (anticodon TCA) detected — ARWEN false positive')
     if below_expected:
         reasons.append(f'tRNA count {trnas_before} < expected {expected_trna_count}')
+    if has_artifact:
+        reasons.append('tRNA of anomalous length (< 50 or > 200 nt)')
+    if distinct_short:
+        reasons.append('duplicated isoacceptors leave fewer distinct tRNAs than expected')
 
     audit: dict = {
         'timestamp':       datetime.datetime.utcnow().isoformat(),
@@ -300,30 +320,24 @@ def apply_mitfi_fallback(
 
     # ── Step 1: identify ARWEN tRNAs to remove ───────────────────────────────
     arwen_removed_info: list[dict] = []
-    products_to_remove: set[str] = set()
+    flagged: list = []   # the features themselves: a valid tRNA may share the product
 
     for feat in all_trnas:
         product = feat.qualifiers.get('product', [''])[0]
         if _trna_is_stop(feat):
-            products_to_remove.add(product)
+            flagged.append(feat)
             arwen_removed_info.append({'product': product, 'reason': 'tRNA-Stop'})
         elif _trna_is_artifact(feat):
-            length = int(feat.location.end) - int(feat.location.start)
-            products_to_remove.add(product)
+            flagged.append(feat)
             arwen_removed_info.append({
-                'product': product, 'length_nt': length, 'reason': 'TRNA_LENGTH_ARTIFACT',
+                'product': product, 'length_nt': len(feat.location),
+                'reason': 'TRNA_LENGTH_ARTIFACT',
             })
 
-    def _flagged(feat) -> bool:
-        """True for tRNA features and their gene wrappers that should be removed."""
-        if feat.type == 'tRNA':
-            return feat.qualifiers.get('product', [''])[0] in products_to_remove
-        if feat.type == 'gene':
-            return (feat.qualifiers.get('gene', [''])[0] in products_to_remove
-                    or feat.qualifiers.get('product', [''])[0] in products_to_remove)
-        return False
-
-    record.features = [f for f in record.features if not _flagged(f)]
+    # A flagged tRNA and the gene feature over the same stretch, on the same strand.
+    spans = {str(f.location) for f in flagged}
+    record.features = [f for f in record.features
+                       if not (f.type in ('tRNA', 'gene') and str(f.location) in spans)]
 
     # Amino acids still covered after filtering (arwen_valid)
     arwen_valid_trnas = [f for f in record.features if f.type == 'tRNA']

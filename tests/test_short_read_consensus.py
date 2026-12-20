@@ -66,7 +66,7 @@ def test_consensus(tmp: Path) -> list[str]:
         anchor = gene_dir / "region.fa"
         anchor.write_text(f">region_TEST\n{assembly}\n")
 
-        cons, _cmd, n_used, _sites = _mafft_consensus(
+        cons, _cmd, n_used, _sites, _unsupported = _mafft_consensus(
             reads, anchor, gene_dir, 8, GAP_THR, MAJ_FREQ, MIN_DEPTH, 500
         )
 

@@ -24,11 +24,14 @@ codon (_truncated_stop_check, annotation only).
 """
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import os
 import random
 import shutil
 import subprocess
+import uuid
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -43,7 +46,8 @@ from Bio.SeqFeature import (AfterPosition, BeforePosition, CompoundLocation,
 from .io import feature_name
 from .refinement import _normalize_token
 from .utils import (ANCHOR_MIN_COV, ANCHOR_TBLASTN_EVALUE, _best_tblastn_coords,
-                    _is_stop, _run_tblastn, best_hit_coverage, PARTIAL_STOPS, safe_get)
+                    _is_stop, _run_tblastn, best_hit_coverage, cds_table, coding_nt,
+                    PARTIAL_STOPS, run_pipeline, safe_get, tool)
 
 _MINIMAP2_PRESETS: dict[str, str] = {
     "hifi":     "-ax map-hifi",
@@ -204,8 +208,15 @@ _RNA_TYPES = frozenset({"tRNA", "rRNA"})
 # consensus disagrees with, which nothing else flagged. See _racon_consensus.
 _CONSENSUS_MODES = ("off", "rescue", "rescue_detect")
 
+# Ties each audit entry and summary row to the run that wrote it (the log is
+# appended to across runs).
+_RUN_ID = ""
+_SUMMARY_COLUMNS = ["gene", "problem", "action", "stops_before", "stops_after",
+                    "n_fraction", "length_nt", "candidate_id", "run_id"]
+
 # What a first attempt that built a candidate ends in: no second attempt follows.
-_CANDIDATE_BUILT = frozenset({"SUGGEST", "APPLIED", "NOT_SELECTED", "DIAGNOSE_ONLY"})
+_CANDIDATE_BUILT = frozenset({"SUGGEST", "APPLIED", "NOT_SELECTED", "NOT_APPROVED",
+                              "DIAGNOSE_ONLY", "REJECTED_BREAKS_NEIGHBOUR"})
 
 # The racon stretch of a gene goes in as this many identical reads: the MAFFT
 # consensus needs min_depth (5) reads per column, and every later step reads it as
@@ -288,23 +299,21 @@ def repair_cds_local_consensus(
         raise ValueError(f"local_consensus.consensus_candidate must be one of "
                          f"{', '.join(_CONSENSUS_MODES)}, not {consensus_candidate!r}")
 
-    # Which genes apply mode is allowed to write. Absent or empty = all, the earlier
-    # behaviour. It is what makes per-gene review possible: in suggest the curator
-    # decides gene by gene, and the apply that follows writes only what was
-    # accepted, instead of all-or-nothing. Outside the list, the candidate is still
-    # built and logged (action NOT_SELECTED) — the decision stays in the audit log.
-    apply_genes = safe_get(lc, ["apply_genes"], None)
-    selected_genes = ({_normalize_token(str(g)) for g in apply_genes}
-                      if apply_genes else None)
+    # What apply may write: the genes of apply_genes and, unless the review is
+    # waived, only the candidates approved in a suggest run. A candidate built
+    # outside them is logged (NOT_SELECTED, NOT_APPROVED) and not written.
+    selected_genes, approved = apply_approval(config, mode)
 
     reads_cfg   = safe_get(config, ["reads"], {})
     technology  = safe_get(reads_cfg, ["technology"], "hifi")
-    preset      = _MINIMAP2_PRESETS.get(technology, "-x map-hifi")
     reads_paths = _resolve_reads(reads_cfg)
+    preset      = _MINIMAP2_PRESETS[technology]
 
     ref_gb       = safe_get(config, ["input", "reference_gb"], None)
     ref_proteins = _load_ref_proteins(Path(ref_gb), genetic_code) if ref_gb else {}
 
+    global _RUN_ID
+    _RUN_ID = f"{datetime.utcnow():%Y%m%dT%H%M%S}-{uuid.uuid4().hex[:6]}"
     versions       = _tool_versions()
     if consensus_candidate != "off":
         versions["racon"] = _racon_version()
@@ -322,8 +331,7 @@ def repair_cds_local_consensus(
     # stingless bee run that flipped COX3 from APPLIED to REJECTED_NO_BOUNDARY_FIT —
     # identical reads (9106 fetched, 93 past the filters), consensus from 0 stops
     # and 1.9% Ns to 14 stops and 22% Ns — because ATP6's repair had rewritten
-    # 184 nt inside COX3's flank. It also made the step order-dependent and the
-    # BAM cache, keyed on coordinates, stale whenever that happened.
+    # 184 nt inside COX3's flank. It also made the step order-dependent.
     pristine_seq = record.seq
 
     # The protein of each CDS as it came in, as the yardstick for the [9] gate: a
@@ -367,6 +375,9 @@ def repair_cds_local_consensus(
         gene     = p["gene"]
         gene_dir = step_dir / gene if racon_src is None else step_dir / gene / "racon"
         gene_dir.mkdir(parents=True, exist_ok=True)
+        # A candidate of an earlier run must not pass for this one's.
+        for stale in (f"{gene}_candidate.fa", f"{gene}_candidate_protein.fa"):
+            (gene_dir / stale).unlink(missing_ok=True)
 
         start1     = int(p.get("start", p.get("old_start", p.get("candidate_start", 1))))
         end0       = int(p.get("end",   p.get("old_end",   p.get("candidate_end", len(record.seq)))))
@@ -390,7 +401,7 @@ def repair_cds_local_consensus(
         prob_reason = str(p.get("problem_reason", "") or "") or None
         prob_type   = prob_reason or "GENE_ABSENT"
 
-        # Three decisions below used to test prob_type == "MISSING", which was
+        # The decisions below used to test prob_type == "MISSING", which was
         # the stop count and not the label's meaning. They keep reading the stop
         # count, under its own name, so relabelling moves nothing.
         no_internal_stop = stops_bef == 0
@@ -456,21 +467,11 @@ def repair_cds_local_consensus(
         )
         bam_path     = gene_dir / "mapped.filtered.bam"
         ref_name     = f"region_{gene}"
-        cur_coord    = f"{start0} {end0} {strand}"
         region_label = f"{record.id}:{reg_start0}-{reg_end0}"
 
         # ── [2] map reads to assembly region ─────────────────────────────────
-        coord_cache = gene_dir / "coords.txt"
-        if racon_src is not None or (bam_path.exists()
-                and coord_cache.exists()
-                and coord_cache.read_text().strip() == cur_coord):
-            cmds_map = []
-        else:
-            if bam_path.exists():
-                bam_path.unlink()
-                Path(str(bam_path) + ".bai").unlink(missing_ok=True)
-            cmds_map = _map_and_filter(reads_paths, preset, target_fa, bam_path, threads, min_mq)
-            coord_cache.write_text(cur_coord)
+        cmds_map = [] if racon_src is not None else _map_region(
+            reads_paths, preset, target_fa, bam_path, threads, min_mq, versions)
         cmds = cmds + cmds_map
 
         # ── [3] extract mapped reads → reads_candidate.fa ────────────────────
@@ -508,20 +509,14 @@ def repair_cds_local_consensus(
             n_asm = counts.get(asm_w, 0)
             if depth >= min_depth and n_asm / depth >= maj_freq \
                     and len(strands.get(asm_w, ())) == 2:
-                if mode == "diagnose":
-                    action = "DIAGNOSE_ONLY"
-                elif mode == "apply" and selected_genes is not None \
-                        and _normalize_token(gene) not in selected_genes:
-                    action = "NOT_SELECTED"
-                elif mode == "apply":
-                    action = "APPLIED"
-                else:
-                    action = "SUGGEST"
+                new_cds = str(pristine_seq[new_s0:new_e0] if strand == 1
+                              else pristine_seq[new_s0:new_e0].reverse_complement()).upper()
+                cand_id = _candidate_id(gene, strand, str(pristine_seq[ann_s0:ann_e0]),
+                                        new_cds)
+                action = _decide(mode, gene, cand_id, selected_genes, approved)
                 if action == "APPLIED":
                     _move_cds_start(record, gene, *(_lift(x, splices) for x in
                                                     (ann_s0, ann_e0, new_s0, new_e0)))
-                new_cds = str(pristine_seq[new_s0:new_e0] if strand == 1
-                              else pristine_seq[new_s0:new_e0].reverse_complement()).upper()
                 entry = _make_entry(
                     gene, prob_type, action, versions, cmds, stops_bef, 0,
                     evidence_extra={
@@ -539,8 +534,10 @@ def repair_cds_local_consensus(
                         "reads_supporting": n_asm,
                         "reads_spanning": depth,
                         "problem_reason": prob_reason,
+                        **_approval_note(mode, action, approved),
                     },
-                    candidate={"sequence_nt": new_cds, "length_nt": len(new_cds),
+                    candidate={"candidate_id": cand_id,
+                               "sequence_nt": new_cds, "length_nt": len(new_cds),
                                "length_aa": len(new_cds) // 3, "internal_stops": 0,
                                "terminal_stop": "yes" if _is_stop(new_cds[-3:], genetic_code)
                                else "no", "fasta_path": None})
@@ -548,7 +545,8 @@ def repair_cds_local_consensus(
                 audit_entries.append(entry)
                 summary_rows.append({"gene": gene, "problem": prob_type, "action": action,
                                      "stops_before": stops_bef, "stops_after": 0,
-                                     "n_fraction": 0.0, "length_nt": len(new_cds)})
+                                     "n_fraction": 0.0, "length_nt": len(new_cds),
+                                     "candidate_id": cand_id})
                 return
 
         # ── [4] tblastn protein vs reads ─────────────────────────────────────
@@ -628,7 +626,7 @@ def repair_cds_local_consensus(
         # -- and the consensus is 675 nt, 0.9% Ns, 225 aa, 0 stops: the length of
         # the tblastn span and of the reference protein.
         anchor_fa = _coding_anchor(target_fa, gene_dir, gene, strand)
-        consensus_nt, mafft_cmd, n_mafft, split_sites = _mafft_consensus(
+        consensus_nt, mafft_cmd, n_mafft, split_sites, unsupported = _mafft_consensus(
             filtered_seqs, anchor_fa, gene_dir, threads,
             gap_col_thr, maj_freq, min_depth, mafft_max_reads,
         )
@@ -835,6 +833,9 @@ def repair_cds_local_consensus(
             for site in split_sites
             if cand_off < 0 or cand_off <= site["consensus_pos"] < cand_off + len(best_seq)
         ]
+        # Bases of the candidate no read supports; unplaced, all of them count.
+        unsupported_nt = sum(1 for i in unsupported
+                             if cand_off < 0 or cand_off <= i < cand_off + len(best_seq))
 
         # Identity of the candidate with the assembly stretch it replaces. It tells
         # whether the scaffold is the same molecule the reads came from: repairing
@@ -935,11 +936,29 @@ def repair_cds_local_consensus(
         )
 
         worse_than_annotation = worse_by_reference or drops_terminal_stop
+        # COORD_SHIFT moves boundaries on reference homology alone: the new CDS has
+        # to begin and end like a gene. Heterocephalus ND3 (E6): a correct CDS was
+        # traded for a longer one, 6 nt off at the start and ending in no stop, which
+        # the rulers above let through. The price: a candidate close to right but
+        # still without a stop is refused too, and stays in the audit for review.
+        invalid_ends = (
+            _invalid_ends(best_seq, val["terminal_stop"], incomplete, genetic_code)
+            if prob_type == "COORD_SHIFT" else []
+        )
+        # An end flush with the edge of the linear sequence (under one codon left)
+        # is a gene cut by the linearization: the rest of it is at the other side.
+        if invalid_ends and coords_confirmed:
+            at_edge = (start0 < 3, len(record.seq) - end0 < 3)
+            five_at_edge, three_at_edge = at_edge if strand == 1 else at_edge[::-1]
+            invalid_ends = [e for e in invalid_ends
+                            if not (five_at_edge if e == "5'" else three_at_edge)]
         identity_floor = (min_identity_pct if anchor_pident is None
                           else min(min_identity_pct, anchor_pident - IDENTITY_BELOW_ANCHOR_PP))
 
         if stops_aft > 0:
             action = "REJECTED_STOPS_REMAIN"
+        elif unsupported_nt:
+            action = "REJECTED_LOW_COVERAGE"
         elif n_frac > max_n_frac:
             action = "REJECTED_HIGH_N"
         elif identity_pct is not None and identity_pct < identity_floor:
@@ -957,15 +976,27 @@ def repair_cds_local_consensus(
             action = "REJECTED_ANCHOR_ON_OTHER_GENE"
         elif worse_than_annotation:
             action = "REJECTED_WORSE_THAN_ANNOTATION"
-        elif mode == "apply" and selected_genes is not None \
-                and _normalize_token(gene) not in selected_genes:
-            action = "NOT_SELECTED"
-        elif mode == "apply":
-            action = "APPLIED"
+        elif invalid_ends:
+            action = "REJECTED_INVALID_ENDS"
         else:
-            action = "SUGGEST"
+            action = None
+        # Ties the approval to what would be written and to what it replaces.
+        cand_id = _candidate_id(
+            gene, strand, str(pristine_seq[start0 - lift_s:end0 - lift_e]), best_seq)
+        if action is None:
+            action = _decide(mode, gene, cand_id, selected_genes, approved)
+        # What the splice would do to the other CDS and RNAs, tried on a copy. apply
+        # refuses it; suggest only reports it, since the candidate of the other gene
+        # may resolve it.
+        regression = {}
+        if action in ("APPLIED", "SUGGEST", "DIAGNOSE_ONLY"):
+            regression = _neighbour_regression(record, gene, start0, end0, strand,
+                                               best_seq, genetic_code)
+            if regression and action == "APPLIED":
+                action = "REJECTED_BREAKS_NEIGHBOUR"
 
-        # A racon candidate that passed the gates is also compared with the reads: the
+        # A racon candidate that passed the gates is also compared with the reads, at
+        # least min_depth of them at each place: the
         # gates measure its protein against the reference, and a base racon got wrong
         # can translate as well as the right one. It is refused unless, at every place
         # where it differs from the stretch it replaces, more than half of the reads
@@ -973,7 +1004,8 @@ def repair_cds_local_consensus(
         # neither is what the reads have, most of them tie and a stray one would
         # otherwise decide (R. brachyura COX1, 1 read to 0 with 60 ties).
         read_support = None
-        if racon_src is not None and action in ("SUGGEST", "APPLIED", "NOT_SELECTED"):
+        if racon_src is not None and action in ("SUGGEST", "APPLIED", "NOT_SELECTED",
+                                                "NOT_APPROVED", "DIAGNOSE_ONLY"):
             mol_fa = step_dir / "racon" / "molecule.fa"
             if not racon_map_cmds:
                 racon_map_cmds.extend(_map_to_molecule(reads_paths, preset, mol_fa,
@@ -985,20 +1017,23 @@ def repair_cds_local_consensus(
             plus = (best_seq if strand == 1
                     else str(Seq(best_seq).reverse_complement())).upper()
             read_support = _read_support(racon_bam, mol, s0,
-                                         s0 + (end0 - lift_e) - (start0 - lift_s), plus)
+                                         s0 + (end0 - lift_e) - (start0 - lift_s), plus,
+                                         min_mq)
             for site in read_support:  # back to the coordinates of the input molecule
                 at = (site["start"] + racon_cut) % len(mol)
                 site["start"], site["end"] = at, at + site["end"] - site["start"]
-            if any(2 * x["reads_for_candidate"] <= x["reads"] for x in read_support):
+            if any(x["reads"] < min_depth or 2 * x["reads_for_candidate"] <= x["reads"]
+                   for x in read_support):
                 action = "REJECTED_READS_DISAGREE"
 
         # Write candidate FASTA for all non-diagnose outcomes where a valid sequence
         # was built (including REJECTED_NO_ANCHOR_IN_ASSEMBLY for inspection).
-        _will_write = action in ("SUGGEST", "APPLIED", "NOT_SELECTED",
+        _will_write = action in ("SUGGEST", "APPLIED", "NOT_SELECTED", "NOT_APPROVED",
+                                  "DIAGNOSE_ONLY", "REJECTED_BREAKS_NEIGHBOUR",
                                   "REJECTED_LOW_IDENTITY", "REJECTED_NO_ANCHOR_IN_ASSEMBLY",
                                   "REJECTED_ANCHOR_ON_OTHER_GENE",
                                   "REJECTED_WORSE_THAN_ANNOTATION",
-                                  "REJECTED_CROSSES_ORIGIN",
+                                  "REJECTED_INVALID_ENDS", "REJECTED_CROSSES_ORIGIN",
                                   "REJECTED_READS_DISAGREE")
         cand_fa = None
         if mode != "diagnose" and _will_write:
@@ -1009,8 +1044,7 @@ def repair_cds_local_consensus(
 
         if action == "APPLIED":
             replaced = str(record.seq[start0:end0]).upper()
-            _apply_to_record(record, gene, start0, end0, strand, best_seq,
-                             no_internal_stop, genetic_code)
+            _apply_to_record(record, gene, start0, end0, strand, best_seq, genetic_code)
             splices.append((start0, replaced,
                             str(record.seq[start0:start0 + len(best_seq)]).upper()))
 
@@ -1027,6 +1061,7 @@ def repair_cds_local_consensus(
                 "mafft_gap_col_threshold": gap_col_thr,
                 "min_depth": min_depth,
                 "consensus_n_fraction": n_frac,
+                "unsupported_nt": unsupported_nt,
                 "min_identity_floor": round(identity_floor, 1),
                 "heteroplasmic_sites": heteroplasmic_sites,
                 "problem_reason": prob_reason,
@@ -1066,12 +1101,16 @@ def repair_cds_local_consensus(
                 # Taken from the assembly, not voted by the reads: see _full_stop_after.
                 "candidate_stop_from_assembly": stop,
                 "worse_than_annotation": worse_than_annotation,
+                **({"invalid_ends": invalid_ends} if invalid_ends else {}),
                 **({} if read_support is None else {"read_support": read_support}),
                 **rna_ctx,
                 **({"source": "reads_recovery"} if no_internal_stop else {}),
                 **pident_info,
+                **_approval_note(mode, action, approved),
+                **({"neighbour_regression": regression} if regression else {}),
             },
             candidate={
+                "candidate_id": cand_id,
                 "sequence_nt": best_seq if _will_write else None,
                 "length_nt": len(best_seq),
                 "length_aa": len(val["aa_seq"].rstrip("*")),
@@ -1088,6 +1127,7 @@ def repair_cds_local_consensus(
             "gene": gene, "problem": prob_type, "action": action,
             "stops_before": stops_bef, "stops_after": stops_aft,
             "n_fraction": round(n_frac, 4), "length_nt": len(best_seq),
+            "candidate_id": cand_id,
         })
 
     # Each problem goes through the reads first. Where that leaves no candidate
@@ -1129,6 +1169,7 @@ def repair_cds_local_consensus(
             "stops_after": e["evidence"].get("stop_codons_after"),
             "n_fraction": e["evidence"].get("consensus_n_fraction"),
             "length_nt": (e.get("candidate") or {}).get("length_nt"),
+            "candidate_id": (e.get("candidate") or {}).get("candidate_id"),
         }
         for e in {e["gene"]: e for e in audit_entries}.values()
     ]
@@ -1136,7 +1177,7 @@ def repair_cds_local_consensus(
     if reads_paths:
         t_entries, t_rows = _terminal_stop_check(
             record, reads_paths, preset, min_mq, min_depth, maj_freq, genetic_code,
-            step_dir, threads, mode, selected_genes, versions, circular)
+            step_dir, threads, mode, selected_genes, versions, circular, approved)
         for e in t_entries:
             _append_audit(audit_log, e)
         audit_entries.extend(t_entries)
@@ -1147,7 +1188,7 @@ def repair_cds_local_consensus(
     open_genes = {e["gene"] for e in audit_entries
                   if e["problem"] == "TERMINAL_STOP_READS" or e["action"] == "SUGGEST"}
     s_entries, s_rows = _truncated_stop_check(
-        record, genetic_code, mode, selected_genes, versions, open_genes)
+        record, genetic_code, mode, selected_genes, versions, open_genes, approved)
     for e in s_entries:
         _append_audit(audit_log, e)
     audit_entries.extend(s_entries)
@@ -1163,22 +1204,90 @@ def repair_cds_local_consensus(
         _append_audit(audit_log, scaffold_entry)
         audit_entries.append(scaffold_entry)
 
-    if summary_rows:
-        import pandas as pd
-        pd.DataFrame(summary_rows).to_csv(step_dir / "summary.tsv", sep="\t", index=False)
+    # Always written, empty included: left in place, an earlier run's summary would
+    # be read as this run's.
+    import pandas as pd
+    pd.DataFrame([{**r, "run_id": _RUN_ID} for r in summary_rows],
+                 columns=_SUMMARY_COLUMNS).to_csv(step_dir / "summary.tsv", sep="\t",
+                                                  index=False)
 
     return audit_entries
 
 
 # ── Private helpers ────────────────────────────────────────────────────────────
 
+# ── What apply may write ───────────────────────────────────────────────────────
+
+_MODES = ("diagnose", "suggest", "apply")
+
+
+def apply_approval(config: dict, mode: str) -> tuple[set[str] | None, set[str] | None]:
+    """(genes apply may write, approved candidate ids); None means no restriction.
+
+    Outside apply there is nothing to restrict. apply needs local_consensus.apply_genes
+    (a list, or `all`; an empty list approves nothing) and either approved_candidates,
+    the candidate ids ticked in a suggest run, or apply_without_review: true.
+    """
+    if mode not in _MODES:
+        raise ValueError(f"local_consensus.mode must be one of {', '.join(_MODES)}, "
+                         f"not {mode!r}")
+    if mode != "apply":
+        return None, None
+    lc = safe_get(config, ["local_consensus"], {})
+    genes = safe_get(lc, ["apply_genes"], None)
+    if genes == "all":
+        selected = None
+    elif isinstance(genes, list):
+        selected = {_normalize_token(str(g)) for g in genes}
+    else:
+        raise ValueError("local_consensus.mode: apply needs local_consensus.apply_genes: "
+                         "a list of genes, or `all`")
+    if safe_get(lc, ["apply_without_review"], False) is True:
+        return selected, None
+    approved = safe_get(lc, ["approved_candidates"], None)
+    if not isinstance(approved, list):
+        raise ValueError(
+            "local_consensus.mode: apply needs local_consensus.approved_candidates, the "
+            "candidate_id of each candidate reviewed in a suggest run (the report writes "
+            "this list; summary.tsv has the ids), or apply_without_review: true")
+    return selected, {str(x) for x in approved}
+
+
+def _candidate_id(gene: str, strand: int, replaced: str, new: str) -> str:
+    """Identity of an edit: the gene, its strand, the bases it replaces and the bases
+    it writes. The prefix keeps YAML from reading an all-digit id as a number."""
+    key = "\n".join([_normalize_token(gene), str(strand), replaced.upper(), new.upper()])
+    return "c" + hashlib.sha256(key.encode()).hexdigest()[:16]
+
+
+def _decide(mode: str, gene: str, cand_id: str, selected_genes: set[str] | None,
+            approved: set[str] | None) -> str:
+    """Action of a candidate that passed the gates."""
+    if mode == "diagnose":
+        return "DIAGNOSE_ONLY"
+    if mode != "apply":
+        return "SUGGEST"
+    if selected_genes is not None and _normalize_token(gene) not in selected_genes:
+        return "NOT_SELECTED"
+    if approved is not None and cand_id not in approved:
+        return "NOT_APPROVED"
+    return "APPLIED"
+
+
+def _approval_note(mode: str, action: str, approved: set[str] | None) -> dict:
+    """What the audit log says about the review of an applied candidate."""
+    if mode != "apply" or action != "APPLIED":
+        return {}
+    return {"approval": "waived (apply_without_review)" if approved is None
+            else "candidate_id in approved_candidates"}
+
 # ── Consensus candidate (racon) ────────────────────────────────────────────────
 
 def _racon_version() -> str:
-    if shutil.which("racon") is None:
+    if shutil.which(tool("racon")) is None:
         raise RuntimeError("local_consensus.consensus_candidate needs racon on the PATH "
                            "(bioconda: racon); install it or set consensus_candidate: off")
-    r = subprocess.run(["racon", "--version"], capture_output=True, text=True)
+    r = subprocess.run([tool("racon"), "--version"], capture_output=True, text=True)
     return ((r.stdout or "") + (r.stderr or "")).strip().split()[0]
 
 
@@ -1200,11 +1309,11 @@ def _racon_consensus(seq: str, reads_paths: list[str], preset: str, work_dir: Pa
     mol_fa = work_dir / "molecule.fa"
     mol_fa.write_text(f">molecule\n{seq}\n")
     paf = work_dir / "reads_vs_molecule.paf"
-    map_cmd = ["minimap2", "-t", str(threads), *preset.replace("-ax", "-x").split(),
+    map_cmd = [tool("minimap2"), "-t", str(threads), *preset.replace("-ax", "-x").split(),
                str(mol_fa), reads]
     with open(paf, "w") as fh:
         subprocess.run(map_cmd, check=True, stdout=fh, stderr=subprocess.DEVNULL)
-    racon_cmd = ["racon", "-u", "-t", str(threads), reads, str(paf), str(mol_fa)]
+    racon_cmd = [tool("racon"), "-u", "-t", str(threads), reads, str(paf), str(mol_fa)]
     out = subprocess.run(racon_cmd, check=True, capture_output=True, text=True).stdout
     paf.unlink()
     polished = "".join(l.strip() for l in out.splitlines() if not l.startswith(">")).upper()
@@ -1266,7 +1375,7 @@ def _consensus_diff_problems(record, racon_seq: str, margin: int, genetic_code: 
         s0, e0 = int(feat.location.start), int(feat.location.end)
         if seq[max(0, s0 - margin):e0 + margin] in hay:
             continue
-        cds = str(feat.extract(record.seq)).upper()
+        cds = coding_nt(feat, record.seq)
         aa = str(Seq(cds[:len(cds) // 3 * 3]).translate(table=genetic_code))
         out.append({"gene": gene, "start": s0 + 1, "end": e0,
                     "strand": "+" if feat.location.strand == 1 else "-",
@@ -1279,11 +1388,11 @@ def _map_to_molecule(reads_paths: list[str], preset: str, mol_fa: Path, bam_path
                      threads: int) -> list[str]:
     """Every read aligned to the whole molecule, sorted and indexed. Supplementary
     alignments stay: a read crossing the end of the linear sequence is split there."""
-    map_cmd = (f"minimap2 -t {threads} {preset} --secondary=no --sam-hit-only {mol_fa} "
-               f"{' '.join(reads_paths)} | samtools sort -@ {threads} -o {bam_path}")
-    idx_cmd = f"samtools index {bam_path}"
-    subprocess.run(map_cmd, shell=True, check=True)
-    subprocess.run(idx_cmd, shell=True, check=True)
+    map_cmd = run_pipeline(
+        [tool("minimap2"), "-t", threads, *preset.split(), "--secondary=no", "--sam-hit-only",
+         mol_fa, *reads_paths],
+        [tool("samtools"), "sort", "-@", threads, "-o", bam_path])
+    idx_cmd = run_pipeline([tool("samtools"), "index", bam_path])
     return [map_cmd, idx_cmd]
 
 
@@ -1340,13 +1449,17 @@ def _infix_distance(query: str, text: str) -> int:
     return best
 
 
-def _read_stretches(bam_path: Path, w0: int, w1: int, mol_len: int) -> list[str]:
+def _read_stretches(bam_path: Path, w0: int, w1: int, mol_len: int,
+                    min_mq: int = 0) -> list[str]:
     """The sequence of each read over [w0, w1) of the molecule, plus the slack, for up
-    to _SITE_MAX_READS of the alignments that go beyond the window on both sides."""
+    to _SITE_MAX_READS of the reads mapped with min_mq or better that go beyond the
+    window on both sides, one alignment per read."""
     lo, hi = max(0, w0 - _SITE_SPAN_NT), min(mol_len, w1 + _SITE_SPAN_NT)
     with pysam.AlignmentFile(str(bam_path), "rb") as bam:
-        covering = [r for r in bam.fetch("molecule", w0, w1)
-                    if r.reference_start <= lo and r.reference_end >= hi]
+        covering = list({
+            (r.query_name, r.is_read2): r for r in bam.fetch("molecule", w0, w1)
+            if r.mapping_quality >= min_mq
+            and r.reference_start <= lo and r.reference_end >= hi}.values())
     if len(covering) > _SITE_MAX_READS:
         covering = random.Random(1).sample(covering, _SITE_MAX_READS)
     stretches = []
@@ -1362,7 +1475,8 @@ def _read_stretches(bam_path: Path, w0: int, w1: int, mol_len: int) -> list[str]
     return stretches
 
 
-def _read_support(bam_path: Path, mol: str, start0: int, end0: int, new: str) -> list[dict]:
+def _read_support(bam_path: Path, mol: str, start0: int, end0: int, new: str,
+                  min_mq: int = 0) -> list[dict]:
     """How the reads vote on putting *new* (forward strand) over mol[start0:end0].
 
     The stretch with its flanks, as it is and as the splice would leave it, are
@@ -1375,7 +1489,7 @@ def _read_support(bam_path: Path, mol: str, start0: int, end0: int, new: str) ->
     offset = start0 - len(left)
     support = []
     for a0, a1, b0, b1 in _difference_sites(old, cand):
-        stretches = _read_stretches(bam_path, offset + a0, offset + a1, len(mol))
+        stretches = _read_stretches(bam_path, offset + a0, offset + a1, len(mol), min_mq)
         votes = Counter()
         for seq in stretches:
             d_old, d_new = _infix_distance(old[a0:a1], seq), _infix_distance(cand[b0:b1], seq)
@@ -1387,17 +1501,40 @@ def _read_support(bam_path: Path, mol: str, start0: int, end0: int, new: str) ->
 
 
 def _resolve_reads(reads_cfg: dict) -> list[str]:
+    """The read files of reads.<technology>; none configured gives an empty list.
+
+    A configured file that is missing is an error: dropped in silence, a run went on
+    with one mate, or without the reads at all. So is a file of another technology,
+    which would be mapped with the preset of this one.
+    """
+    technology = safe_get(reads_cfg, ["technology"], "hifi")
+    if technology not in _MINIMAP2_PRESETS:
+        raise ValueError(f"reads.technology must be one of {', '.join(_MINIMAP2_PRESETS)}, "
+                         f"not {technology!r}")
+    keys = (("illumina_r1", "illumina_r2") if technology == "illumina" else (technology,))
+    extra = [k for k in ("hifi", "ont", "clr", "illumina_r1", "illumina_r2")
+             if k not in keys and reads_cfg.get(k)]
+    if extra:
+        raise ValueError(
+            f"reads.technology is {technology}, but reads.{', reads.'.join(extra)} "
+            f"is also set; reads of more than one technology are not supported")
     paths: list[str] = []
-    for key in ("hifi", "ont", "clr", "illumina_r1", "illumina_r2"):
+    for key in keys:
         v = reads_cfg.get(key)
-        if v is None:
+        if not v:
             continue
-        paths.extend(str(x) for x in (v if isinstance(v, list) else [v]))
-    return [p for p in paths if Path(p).exists()]
+        for p in (v if isinstance(v, list) else [v]):
+            if not Path(str(p)).is_file():
+                raise FileNotFoundError(f"reads.{key}: no such file: {p}")
+            paths.append(str(p))
+    return paths
 
 
-def _proteins_from_record(rec, genetic_code: int) -> dict[str, str]:
-    """Protein of each annotated CDS in the record, by normalised gene name."""
+def _proteins_from_record(rec, genetic_code: int, own_table: bool = False) -> dict[str, str]:
+    """Protein of each annotated CDS in the record, by normalised gene name.
+
+    own_table: translate with the CDS's /transl_table (a reference record), not
+    with genetic_code, which stays the fallback."""
     proteins: dict[str, str] = {}
     for feat in rec.features:
         if feat.type != "CDS":
@@ -1407,8 +1544,9 @@ def _proteins_from_record(rec, genetic_code: int) -> dict[str, str]:
             continue
         gene = _normalize_token(raw)
         try:
-            aa = str(Seq(str(feat.extract(rec.seq)).upper()).translate(
-                table=genetic_code, to_stop=False))
+            aa = str(Seq(coding_nt(feat, rec.seq)).translate(
+                table=cds_table(feat, genetic_code) if own_table else genetic_code,
+                to_stop=False))
         except Exception:
             continue
         proteins[gene] = aa
@@ -1420,7 +1558,7 @@ def _load_ref_proteins(ref_gb: Path, genetic_code: int) -> dict[str, str]:
     if not ref_gb.exists():
         return proteins
     for rec in SeqIO.parse(str(ref_gb), "genbank"):
-        proteins.update(_proteins_from_record(rec, genetic_code))
+        proteins.update(_proteins_from_record(rec, genetic_code, own_table=True))
     return proteins
 
 
@@ -1757,7 +1895,8 @@ def _move_cds_start(record, gene: str, s0: int, e0: int, new_s0: int, new_e0: in
 
 def _terminal_stop_check(record, reads_paths, preset, min_mq, min_depth, maj_freq,
                          genetic_code, step_dir, threads, mode, selected_genes,
-                         versions, circular) -> tuple[list[dict], list[dict]]:
+                         versions, circular,
+                         approved: set[str] | None = None) -> tuple[list[dict], list[dict]]:
     """Check the 3' end of every CDS against the reads; see TERMINAL_WINDOW_IN_NT.
 
     Runs on the molecule as the repairs left it. Logs an entry only where the reads'
@@ -1829,17 +1968,14 @@ def _terminal_stop_check(record, reads_paths, preset, min_mq, min_depth, maj_fre
             in sorted(fixes, key=lambda x: x[9][0], reverse=True):
         w1 = w0 + len(asm)
         span_s0, span_e0, new_cds = fix
-        if mode == "diagnose":
-            action = "DIAGNOSE_ONLY"
-        elif mode == "apply" and selected_genes is not None \
-                and _normalize_token(gene) not in selected_genes:
-            action = "NOT_SELECTED"
-        elif mode == "apply":
-            action = "APPLIED"
-        else:
-            action = "SUGGEST"
+        cand_id = _candidate_id(gene, strand, old_cds, new_cds)
+        action = _decide(mode, gene, cand_id, selected_genes, approved)
+        regression = _neighbour_regression(record, gene, span_s0, span_e0, strand,
+                                           new_cds, genetic_code)
+        if regression and action == "APPLIED":
+            action = "REJECTED_BREAKS_NEIGHBOUR"
         if action == "APPLIED":
-            _apply_to_record(record, gene, span_s0, span_e0, strand, new_cds, True,
+            _apply_to_record(record, gene, span_s0, span_e0, strand, new_cds,
                              genetic_code)
         entry = _make_entry(gene, "TERMINAL_STOP_READS", action, versions, cmds, 0, 0,
                             evidence_extra={
@@ -1855,20 +1991,25 @@ def _terminal_stop_check(record, reads_paths, preset, min_mq, min_depth, maj_fre
                                 "old_length_nt": len(old_cds),
                                 "splice_coords": f"{record.id}:{span_s0}-{span_e0}:"
                                                  f"{'+' if strand == 1 else '-'}",
+                                **_approval_note(mode, action, approved),
+                                **({"neighbour_regression": regression}
+                                   if regression else {}),
                             },
-                            candidate={"sequence_nt": new_cds, "length_nt": len(new_cds),
+                            candidate={"candidate_id": cand_id,
+                                       "sequence_nt": new_cds, "length_nt": len(new_cds),
                                        "length_aa": len(new_cds) // 3 - 1,
                                        "internal_stops": 0, "terminal_stop": "yes",
                                        "fasta_path": None})
         entries.append(entry)
         rows.append({"gene": gene, "problem": "TERMINAL_STOP_READS", "action": action,
                      "stops_before": 0, "stops_after": 0, "n_fraction": 0.0,
-                     "length_nt": len(new_cds)})
+                     "length_nt": len(new_cds), "candidate_id": cand_id})
     return entries, rows
 
 
 def _truncated_stop_check(record, genetic_code: int, mode: str, selected_genes,
-                          versions: dict, open_genes: set[str]
+                          versions: dict, open_genes: set[str],
+                          approved: set[str] | None = None
                           ) -> tuple[list[dict], list[dict]]:
     """Annotate the truncated stop of a CDS that has none: T or TA before an RNA.
 
@@ -1890,7 +2031,8 @@ def _truncated_stop_check(record, genetic_code: int, mode: str, selected_genes,
         if gene in open_genes or isinstance(three, (AfterPosition, BeforePosition)):
             continue
         nt = str(f.extract(record.seq)).upper()
-        if len(nt) % 3 or "*" in str(Seq(nt).translate(table=genetic_code)):
+        cds = coding_nt(f, record.seq)
+        if len(cds) % 3 or "*" in str(Seq(cds).translate(table=genetic_code)):
             continue
         s0, e0 = int(f.location.start), int(f.location.end)
         if _full_stop_after(record, s0, e0, strand, genetic_code):
@@ -1902,15 +2044,8 @@ def _truncated_stop_check(record, genetic_code: int, mode: str, selected_genes,
         rna = next(feature_name(r) for r in record.features if r.type in _RNA_TYPES
                    for p in r.location.parts
                    if (int(p.start) == new_e0 if strand == 1 else int(p.end) == new_s0))
-        if mode == "diagnose":
-            action = "DIAGNOSE_ONLY"
-        elif mode == "apply" and selected_genes is not None \
-                and _normalize_token(gene) not in selected_genes:
-            action = "NOT_SELECTED"
-        elif mode == "apply":
-            action = "APPLIED"
-        else:
-            action = "SUGGEST"
+        cand_id = _candidate_id(gene, strand, nt, nt + added)
+        action = _decide(mode, gene, cand_id, selected_genes, approved)
         if action == "APPLIED":
             # The 5' position object stays: it may be declared partial.
             f.location = (FeatureLocation(f.location.start, new_e0, strand) if strand == 1
@@ -1926,13 +2061,14 @@ def _truncated_stop_check(record, genetic_code: int, mode: str, selected_genes,
                 "new_coords": f"{record.id}:{new_s0}-{new_e0}:{sign}",
                 "old_cds_end": nt[-6:],
                 "old_length_nt": len(nt),
+                **_approval_note(mode, action, approved),
             },
-            candidate={"sequence_nt": nt + added, "length_nt": len(nt) + len(added),
+            candidate={"candidate_id": cand_id, "sequence_nt": nt + added, "length_nt": len(nt) + len(added),
                        "length_aa": len(nt) // 3, "internal_stops": 0,
                        "terminal_stop": f"incomplete ({added})", "fasta_path": None}))
         rows.append({"gene": gene, "problem": "TRUNCATED_STOP_UNANNOTATED", "action": action,
                      "stops_before": 0, "stops_after": 0, "n_fraction": 0.0,
-                     "length_nt": len(nt) + len(added)})
+                     "length_nt": len(nt) + len(added), "candidate_id": cand_id})
     return entries, rows
 
 
@@ -1978,16 +2114,44 @@ def _extract_region(seq, start0: int, end0: int, flank_bp: int,
     return reg_start0, reg_end0, left_flank, left_flank + cds_len
 
 
+def _map_region(reads_paths: list[str], preset: str, region_fa: Path, bam_path: Path,
+                threads: int, min_mq: int, versions: dict) -> list[str]:
+    """_map_and_filter, reusing the BAM already in bam_path when what produced it is
+    unchanged: the read files (path, size, modification time), the region sequence,
+    the preset, min_mq and the mapper versions. Returns the commands run, none on reuse.
+
+    The manifest is removed before remapping and written after the index, so an
+    interrupted run leaves no BAM that looks current."""
+    manifest = bam_path.with_name("mapping.json")
+    key = json.dumps({
+        "reads": [[str(Path(p).resolve()), Path(p).stat().st_size, Path(p).stat().st_mtime_ns]
+                  for p in reads_paths],
+        "region_sha256": hashlib.sha256(region_fa.read_bytes()).hexdigest(),
+        "preset": preset,
+        "min_mq": min_mq,
+        "minimap2": versions.get("minimap2"),
+        "samtools": versions.get("samtools"),
+    }, sort_keys=True)
+    bai = Path(str(bam_path) + ".bai")
+    if bam_path.exists() and bai.exists() and manifest.exists() and manifest.read_text() == key:
+        return []
+    manifest.unlink(missing_ok=True)
+    bam_path.unlink(missing_ok=True)
+    bai.unlink(missing_ok=True)
+    cmds = _map_and_filter(reads_paths, preset, region_fa, bam_path, threads, min_mq)
+    manifest.write_text(key)
+    return cmds
+
+
 def _map_and_filter(reads_paths: list[str], preset: str, region_fa: Path,
                     bam_path: Path, threads: int, min_mq: int) -> list[str]:
     raw_bam  = bam_path.with_suffix(".unsorted.bam")
-    map_cmd  = (f"minimap2 -t {threads} {preset} {region_fa} {' '.join(reads_paths)}"
-                f" | samtools sort -@ {threads} -o {raw_bam}")
-    filt_cmd = f"samtools view -b -q {min_mq} -F 2308 {raw_bam} -o {bam_path}"
-    idx_cmd  = f"samtools index {bam_path}"
-    subprocess.run(map_cmd,  shell=True, check=True)
-    subprocess.run(filt_cmd, shell=True, check=True)
-    subprocess.run(idx_cmd,  shell=True, check=True)
+    map_cmd  = run_pipeline(
+        [tool("minimap2"), "-t", threads, *preset.split(), region_fa, *reads_paths],
+        [tool("samtools"), "sort", "-@", threads, "-o", raw_bam])
+    filt_cmd = run_pipeline([tool("samtools"), "view", "-b", "-q", min_mq, "-F", 2308,
+                             raw_bam, "-o", bam_path])
+    idx_cmd  = run_pipeline([tool("samtools"), "index", bam_path])
     raw_bam.unlink(missing_ok=True)
     return [map_cmd, filt_cmd, idx_cmd]
 
@@ -2238,13 +2402,12 @@ def _run_tblastn_vs_reads(prot_fa: Path, reads_fa: Path, genetic_code: int,
     reads whose hit covers COX2 in the stingless bee.
     """
     # -num_threads is silently ignored by tblastn when -subject is specified (known limitation).
-    cmd = (f"tblastn -query {prot_fa} -subject {reads_fa}"
-           f" -db_gencode {genetic_code} -evalue {evalue}"
-           f" -max_target_seqs {max_targets}"
-           f" -outfmt '6 qaccver saccver pident length qstart qend sstart send evalue bitscore'"
-           f" -out {out_tsv}")
-    subprocess.run(cmd, shell=True, check=True)
-    return cmd
+    return run_pipeline([
+        tool("tblastn"), "-query", prot_fa, "-subject", reads_fa,
+        "-db_gencode", genetic_code, "-evalue", evalue,
+        "-max_target_seqs", max_targets,
+        "-outfmt", "6 qaccver saccver pident length qstart qend sstart send evalue bitscore",
+        "-out", out_tsv])
 
 
 def _extract_hit_regions(
@@ -2372,7 +2535,7 @@ def _mafft_consensus(
     maj_freq: float,
     min_depth: int,
     max_reads: int,
-) -> tuple[str, str, int, list[dict]]:
+) -> tuple[str, str, int, list[dict], list[int]]:
     """Align read regions onto the assembly region and call a column consensus.
 
     The assembly region (anchor_fa) is the alignment frame: MAFFT --addfragments
@@ -2385,9 +2548,16 @@ def _mafft_consensus(
     alignment exceed gap_col_thr (a 150 bp read spans ~13% of a 1143 nt gene),
     which discards the whole consensus.
 
-    Returns (consensus, mafft command, reads used, heteroplasmic sites): a site
-    is an N column whose two commonest bases pass the HETEROPLASMY_* limits,
-    given by its 0-based position in the consensus and the base counts.
+    A base needs min_depth reads that have a base there. Where the assembly has a
+    base and the reads that few, between the first and the last supported column,
+    the consensus gets an N and the position is reported: dropping the column would
+    write a deletion no read shows. At the two ends such columns are trimmed, and
+    an insertion that few reads cover is not written.
+
+    Returns (consensus, mafft command, reads used, heteroplasmic sites,
+    unsupported positions): a site is an N column whose two commonest bases pass
+    the HETEROPLASMY_* limits, given by its 0-based position in the consensus and
+    the base counts; unsupported positions are 0-based in the consensus too.
     """
     if max_reads > 0 and len(seqs) > max_reads:
         # Fixed seed: the audit log claims reproducibility.
@@ -2397,15 +2567,14 @@ def _mafft_consensus(
     out_fa   = gene_dir / "mafft_aligned.fa"
     frags_fa.write_text("".join(f">read_{i}\n{s}\n" for i, s in enumerate(seqs)))
 
-    cmd = (f"mafft --addfragments {frags_fa} --auto --thread {threads} --quiet"
-           f" {anchor_fa} > {out_fa}")
-    subprocess.run(cmd, shell=True, check=True)
+    cmd = run_pipeline([tool("mafft"), "--addfragments", frags_fa, "--auto",
+                        "--thread", threads, "--quiet", anchor_fa], stdout=out_fa)
 
     aligned = [str(rec.seq).upper() for rec in SeqIO.parse(str(out_fa), "fasta")]
     if len(aligned) < 2:
-        return "", cmd, len(seqs), []
+        return "", cmd, len(seqs), [], []
 
-    reads_aln = aligned[1:]
+    anchor, reads_aln = aligned[0], aligned[1:]
     spans: list[tuple[int, int]] = []
     for s in reads_aln:
         cols = [i for i, c in enumerate(s) if c != '-']
@@ -2413,13 +2582,23 @@ def _mafft_consensus(
 
     consensus: list[str] = []
     split_sites: list[dict] = []
-    for col in range(len(aligned[0])):
+    unsupported: list[int] = []
+    pending = 0  # anchor bases without support since the last supported column
+    for col in range(len(anchor)):
         covering = [s[col] for s, (lo, hi) in zip(reads_aln, spans) if lo <= col <= hi]
-        if len(covering) < min_depth:
-            continue
-        if covering.count('-') / len(covering) > gap_col_thr:
-            continue
         non_gap = [b for b in covering if b != '-']
+        deleted = (len(covering) >= min_depth
+                   and covering.count('-') / len(covering) > gap_col_thr)
+        if not deleted and len(non_gap) < min_depth:
+            if anchor[col] != '-':
+                pending += 1
+            continue
+        if pending and consensus:
+            unsupported += range(len(consensus), len(consensus) + pending)
+            consensus += 'N' * pending
+        pending = 0
+        if deleted:
+            continue
         counts = Counter(non_gap).most_common()
         top_base, top_count = counts[0]
         if top_count / len(non_gap) >= maj_freq:
@@ -2434,7 +2613,7 @@ def _mafft_consensus(
                                     "base_counts": dict(counts)})
         consensus.append('N')
 
-    return ''.join(consensus), cmd, len(seqs), split_sites
+    return ''.join(consensus), cmd, len(seqs), split_sites, unsupported
 
 
 # One residue: what an alignment shift at a divergent end is worth (see
@@ -2573,6 +2752,18 @@ def _extend_to_stop(consensus: str, cand: str, genetic_code: int) -> str:
     return cand
 
 
+def _invalid_ends(seq: str, terminal_stop: bool, incomplete: str | None,
+                  genetic_code: int) -> list[str]:
+    """Which ends of a CDS are not a gene's: "5'" without a start codon of the
+    genetic code, "3'" without a stop codon or a truncated T/TA before an RNA.
+    """
+    starts = CodonTable.unambiguous_dna_by_id[genetic_code].start_codons
+    bad = [] if seq[:3].upper() in starts else ["5'"]
+    if not (incomplete or (terminal_stop and len(seq) % 3 == 0)):
+        bad.append("3'")
+    return bad
+
+
 def _validate_candidate(seq_nt: str, genetic_code: int, ref_protein: str) -> dict:
     try:
         # Whole codons: a truncated stop (T/TA) at the end is not translated.
@@ -2638,7 +2829,8 @@ def _applied_cds_check(record, genetic_code: int, versions: dict) -> dict | None
             feat.qualifiers.get("gene", feat.qualifiers.get("product", ["?"]))[0]
         )
         try:
-            aa = str(feat.extract(record.seq).translate(table=genetic_code))
+            nt = coding_nt(feat, record.seq)
+            aa = str(Seq(nt[:len(nt) // 3 * 3]).translate(table=genetic_code))
         except Exception:
             continue
         n = aa.rstrip("*").count("*")
@@ -3003,77 +3195,33 @@ def _settle_on_record(seq: str, pos: int, cand: str, at_start: bool,
 
 
 def _apply_to_record(record, gene: str, start0: int, end0: int, strand: int,
-                     new_seq: str, no_internal_stop: bool, genetic_code: int) -> None:
-    """Replace record.seq[start0:end0] with new_seq and shift all feature coordinates.
+                     new_seq: str, genetic_code: int) -> None:
+    """Replace record.seq[start0:end0] with new_seq and move all feature coordinates.
 
     new_seq must be in coding orientation (5'→3' of gene). For minus-strand genes
     the assembly stores the reverse complement, so we RC before splicing.
     """
     asm_seq = (str(Seq(new_seq).reverse_complement()) if strand == -1 else new_seq)
-    old_len = end0 - start0
+    old_seq = str(record.seq[start0:end0]).upper()
     new_len = len(asm_seq)
-    delta   = new_len - old_len
+    delta   = new_len - (end0 - start0)
+    before  = str(record.seq).upper()
 
     record.seq = record.seq[:start0] + Seq(asm_seq) + record.seq[end0:]
 
-    target_gene    = _normalize_token(gene)
-    target_updated = False
-    new_features: list = []
+    def lift(pos):
+        return _lift(pos, [(start0, old_seq, asm_seq.upper())])
 
-    for feat in record.features:
-        fs      = int(feat.location.start)
-        fe      = int(feat.location.end)
-        fstrand = feat.location.strand
-
-        is_same_gene = (
-            feat.type in ("CDS", "gene")
-            and _normalize_token(
-                feat.qualifiers.get("gene", feat.qualifiers.get("product", [gene]))[0]
-            ) == target_gene
-        )
-
-        # A feature across the origin (join(17277..17337,1..5)) has start 0 and end
-        # len(seq) as a whole: handled as one span it became a tRNA the length of
-        # the molecule, which went into the output and made _full_stop_after refuse
-        # every stop after it (HiFi/ONT grid, 2026-11-25: 4 of 574 outputs). Each
-        # part moves by the same rules as a simple feature.
-        if len(feat.location.parts) > 1 and not is_same_gene:
-            def moved(p0, p1):
-                if p1 <= start0:
-                    return p0, p1
-                if p0 > start0 and p1 > end0:
-                    return p0 + delta, p1 + delta
-                return p0, (p1 + delta if p1 > end0 else p1)
-            feat.location = CompoundLocation(
-                [FeatureLocation(*moved(int(p.start), int(p.end)), strand=p.strand)
-                 for p in feat.location.parts])
-            new_features.append(feat)
-            continue
-
-        if fe <= start0:
-            if not is_same_gene:
-                new_features.append(feat)
-            # else: stale same-gene annotation outside repair region — drop it
-            continue
-
-        if fs >= end0:
-            if not is_same_gene:
-                feat.location = FeatureLocation(fs + delta, fe + delta, strand=fstrand)
-                new_features.append(feat)
-            # else: stale same-gene annotation outside repair region — drop it
-            continue
-
-        is_target = is_same_gene and feat.type == "CDS"
-
-        if is_target:
-            feat.location = FeatureLocation(start0, start0 + new_len, strand=fstrand)
-            target_updated = True
-            new_features.append(feat)
-        elif fs > start0 and fe > end0:
+    def moved(p0, p1):
+        if p1 <= start0:
+            return p0, p1
+        if p0 >= end0:
+            return p0 + delta, p1 + delta
+        if p0 > start0 and p1 > end0:
             # The feature starts inside the edited stretch and leaves it: its content
             # was shifted, not stretched. Shift both coordinates by delta. One that
-            # starts WHERE the stretch does keeps its start (the else below): shifting
-            # it gave COX1's "gene" at the start of the molecule location -1.
+            # starts WHERE the stretch does keeps its start (below): shifting it gave
+            # COX1's "gene" at the start of the molecule location -1.
             #
             # The old rule moved only the end and kept the start, which is right for
             # a feature that CONTAINS the edit (an insertion inside a gene lengthens
@@ -3089,21 +3237,75 @@ def _apply_to_record(record, gene: str, start0: int, end0: int, strand: int,
             # shared bases are the same and there is no version in which each has its
             # own. The gene with more evidence decides (here ATP6, a 227 aa anchor at
             # 100% coverage against 20 of 52 aa for ATP8).
-            feat.location = FeatureLocation(fs + delta, fe + delta, strand=fstrand)
-            new_features.append(feat)
-        else:
-            new_fe = (fe + delta) if fe > end0 else fe
-            feat.location = FeatureLocation(fs, new_fe, strand=fstrand)
-            new_features.append(feat)
+            #
+            # A deletion that would shift the start out of the new stretch moves it
+            # with its bases instead.
+            s0 = p0 + delta
+            return (s0 if s0 >= start0 else lift(p0)), p1 + delta
+        # An end inside the edited stretch follows its bases: left where it was, a
+        # tRNA inside a deletion pointed at what used to come after it.
+        return (lift(p0) if p0 > start0 else p0), lift(p1)
+
+    def part(p):
+        """Where a part of another feature lands.
+
+        An indel inside a repeat has no one place. Where another placement leaves
+        the feature's bases as they were, that one is taken: two genes sharing a
+        run of A got the A given back to one of them stuck onto the other.
+        """
+        p0, p1 = int(p.start), int(p.end)
+        a, b = moved(p0, p1)
+        kept = before[p0:p1]
+        if delta and str(record.seq[a:b]).upper() != kept:
+            for c, d in ((p0, p1), (p0 + delta, p1 + delta), (a, p1), (a, p1 + delta),
+                         (p0, b), (p0 + delta, b)):
+                if str(record.seq[c:d]).upper() == kept:
+                    a, b = c, d
+                    break
+        return FeatureLocation(a, b, strand=p.strand)
+
+    target_gene    = _normalize_token(gene)
+    target_updated = False
+    new_features: list = []
+
+    for feat in record.features:
+        # A feature without /gene or /product is nobody's: it is moved, never taken
+        # for the gene under repair.
+        is_same_gene = (
+            feat.type in ("CDS", "gene")
+            and _normalize_token(
+                feat.qualifiers.get("gene", feat.qualifiers.get("product", [""]))[0]
+            ) == target_gene
+        )
+
+        if is_same_gene:
+            fs, fe = int(feat.location.start), int(feat.location.end)
+            if fe <= start0 or fs >= end0:
+                continue  # stale same-gene annotation outside repair region — drop it
+            if feat.type == "CDS":
+                # The strand is the one the candidate was validated on.
+                feat.location = FeatureLocation(start0, start0 + new_len, strand=strand)
+                feat.qualifiers.pop("transl_except", None)
+                if "codon_start" in feat.qualifiers:
+                    feat.qualifiers["codon_start"] = [1]
+                target_updated = True
+                new_features.append(feat)
+                continue
+
+        # Each part moves on its own. A feature across the origin
+        # (join(17277..17337,1..5)) has start 0 and end len(seq) as a whole: handled
+        # as one span it became a tRNA the length of the molecule, which went into
+        # the output and made _full_stop_after refuse every stop after it (HiFi/ONT
+        # grid, 2026-11-25: 4 of 574 outputs).
+        parts = [part(p) for p in feat.location.parts]
+        feat.location = parts[0] if len(parts) == 1 else CompoundLocation(parts)
+        new_features.append(feat)
 
     record.features = new_features
 
-    # No CDS feature of this gene overlapped the repaired region, so the repair
-    # would leave the new sequence unannotated. Guarded on the stop count, as it
-    # has always been: a gene flagged for internal stops whose feature was not
-    # matched gets no feature here either, which is a separate question from
-    # this label fix.
-    if no_internal_stop and not target_updated:
+    # No CDS feature of this gene overlapped the repaired region: annotate the new
+    # sequence, or the repair would leave it without a CDS.
+    if not target_updated:
         record.features.append(SeqFeature(
             FeatureLocation(start0, start0 + new_len, strand=strand),
             type="CDS",
@@ -3114,6 +3316,49 @@ def _apply_to_record(record, gene: str, start0: int, end0: int, strand: int,
                 "note":         ["APPLIED_local_consensus; recovered by read-based majority consensus"],
             },
         ))
+
+
+def _neighbour_regression(record, gene: str, start0: int, end0: int, strand: int,
+                          new_seq: str, genetic_code: int) -> dict[str, str]:
+    """What the splice would break in the features of the other genes.
+
+    A CDS regresses when it gains an internal stop, loses its stop codon or changes
+    length by other than a multiple of three; a CDS or RNA when nothing of it is
+    left. {feature name: what happens}; empty when the edit leaves them as they were.
+    """
+    trial = copy.deepcopy(record)
+    target = _normalize_token(gene)
+
+    def state(f):
+        nt = str(f.extract(trial.seq))
+        cds = coding_nt(f, trial.seq)
+        aa = str(Seq(cds[:len(cds) // 3 * 3]).translate(table=genetic_code))
+        stop = len(cds) % 3 == 0 and aa.endswith("*")
+        return len(nt), aa.count("*") - stop, stop
+
+    others = [(f, state(f)) for f in trial.features
+              if f.type in ("CDS", *_RNA_TYPES)
+              and not (f.type == "CDS" and _normalize_token(feature_name(f)) == target)]
+    _apply_to_record(trial, gene, start0, end0, strand, new_seq, genetic_code)
+
+    broken: dict[str, str] = {}
+    for f, (length, stops, stop) in others:
+        if not len(f.location):
+            broken[feature_name(f)] = "removed"
+            continue
+        if f.type != "CDS":
+            continue
+        new_length, new_stops, new_stop = state(f)
+        what = []
+        if new_stops > stops:
+            what.append(f"{new_stops - stops} new internal stop(s)")
+        if stop and not new_stop:
+            what.append("loses its stop codon")
+        if (new_length - length) % 3:
+            what.append(f"frame shifted ({new_length - length:+d} nt)")
+        if what:
+            broken[feature_name(f)] = ", ".join(what)
+    return broken
 
 
 def _run_blastn(query_fa: Path, genome_fa: Path, out_tsv: Path, evalue: float) -> str:
@@ -3145,10 +3390,9 @@ def _run_blastn(query_fa: Path, genome_fa: Path, out_tsv: Path, evalue: float) -
     # this read". There the consumer was a hit count with no floors; here it is
     # _best_blastn_coords, which ranks by bitscore behind an identity and a
     # coverage floor.
-    cmd = (f"blastn -task blastn -query {query_fa} -subject {genome_fa}"
-           f" -evalue {evalue} -dust no -outfmt 6 -out {out_tsv}")
-    subprocess.run(cmd, shell=True, check=True)
-    return cmd
+    return run_pipeline([
+        tool("blastn"), "-task", "blastn", "-query", query_fa, "-subject", genome_fa,
+        "-evalue", evalue, "-dust", "no", "-outfmt", 6, "-out", out_tsv])
 
 
 def _best_blastn_coords(blastn_tsv: Path, query_len: int) -> tuple[int, int, int] | None:
@@ -3205,10 +3449,10 @@ def _tool_versions() -> dict:
             return "unknown"
 
     return {
-        "minimap2":  _v(["minimap2", "--version"],  lambda s: s.strip().split()[0]),
-        "samtools":  _v(["samtools", "--version"],  lambda s: s.split("\n")[0].split()[-1]),
-        "tblastn":   _v(["tblastn",  "-version"],   lambda s: s.split("\n")[0].split()[-1]),
-        "mafft":     _v(["mafft",    "--version"],  lambda s: s.strip().split("\n")[0]),
+        "minimap2":  _v([tool("minimap2"), "--version"],  lambda s: s.strip().split()[0]),
+        "samtools":  _v([tool("samtools"), "--version"],  lambda s: s.split("\n")[0].split()[-1]),
+        "tblastn":   _v([tool("tblastn"),  "-version"],   lambda s: s.split("\n")[0].split()[-1]),
+        "mafft":     _v([tool("mafft"),    "--version"],  lambda s: s.strip().split("\n")[0]),
         "pysam":     pysam.__version__,
         "biopython": __import__("Bio").__version__,
     }
@@ -3227,6 +3471,7 @@ def _make_entry(
 ) -> dict:
     return {
         "timestamp": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S"),
+        "run_id": _RUN_ID,
         "gene": gene,
         "problem": prob_type,
         "evidence": {

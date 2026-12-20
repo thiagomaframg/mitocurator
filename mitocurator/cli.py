@@ -8,7 +8,8 @@ from .check_tools import check_tools
 from .gene_qc import diagnose
 from .rotate import move_origin_off_split_genes, rotate_to_gene
 from .refinement import refine_annotation
-from .local_consensus import repair_cds_local_consensus
+from .local_consensus import (_resolve_reads, apply_approval,
+                              repair_cds_local_consensus)
 from .io import read_record, write_record
 from .final_molecule_preparation import run_final_molecule_preparation
 from .polish import run_global_polish
@@ -75,10 +76,9 @@ def cmd_rotate(args):
 
 def cmd_polish(args):
     config = load_config(args.config)
-    assembly = Path(args.input) if args.input else Path(
-        safe_get(config, ["polish", "assembly_fasta"], "") or ""
-    )
-    if not assembly or not assembly.exists():
+    value = args.input or safe_get(config, ["polish", "assembly_fasta"], None)
+    assembly = Path(value) if value else None
+    if assembly is None or not assembly.is_file():
         raise SystemExit(
             "Assembly FASTA not found. Provide --input or set polish.assembly_fasta in config."
         )
@@ -87,17 +87,35 @@ def cmd_polish(args):
     print(f"Polished FASTA written to: {out}")
 
 
+def _final_molecule(config: dict, input_gb: Path, outdir: Path) -> Path:
+    """run and final-molecule read the final_molecule block the same way."""
+    fm_cfg = safe_get(config, ["final_molecule"], {}) or {}
+    return run_final_molecule_preparation(
+        config,
+        input_gb,
+        outdir,
+        at_window_size=int(fm_cfg.get("at_window_size", 500)),
+        at_min_pct=float(fm_cfg.get("at_min_pct", 85.0)),
+        at_min_len=int(fm_cfg.get("at_min_len", 500)),
+        expected_length=fm_cfg.get("expected_length"),
+    )
+
+
 def cmd_final_molecule(args):
     config = load_config(args.config)
     input_gb = Path(config["input"]["mitogenome"])
     step_name = safe_get(config, ["output", "step_dirs", "final_molecule"], "07_final_molecule")
     outdir = ensure_dir(outdir_from_config(config) / step_name)
-    out = run_final_molecule_preparation(config, input_gb, outdir)
+    out = _final_molecule(config, input_gb, outdir)
     print(f"Final molecule written to: {out}")
 
 
 def cmd_run(args):
     config = load_config(args.config)
+    # Refuse an unusable mode or apply approval before any step runs.
+    if safe_get(config, ["local_consensus", "enabled"], True):
+        apply_approval(config, safe_get(config, ["local_consensus", "mode"], "suggest"))
+        _resolve_reads(safe_get(config, ["reads"], {}))
     root = outdir_from_config(config)
     print(f"MitoCurator run directory: {root}")
 
@@ -105,28 +123,26 @@ def cmd_run(args):
     tc = check_tools(config, logs)
     print(f"[1/9] Tool check: {tc}")
 
-    # [2/9] Global polish — optional; runs on raw assembly FASTA before annotation.
-    # MitoFinder must be re-run on the polished FASTA (external step) before cmd_run
-    # can proceed to refinement. If polish is disabled or assembly_fasta is absent,
-    # this step is skipped and cmd_run continues from config["input"]["mitogenome"].
-    polish_enabled = bool(safe_get(config, ["polish", "enabled"], False))
-    polish_dir = None
-    if polish_enabled:
+    # [2/9] Global polish — optional; runs on the raw assembly FASTA before
+    # annotation. The polished sequence has no annotation, so the run stops there:
+    # going on would curate the old GenBank, without the polishing.
+    if bool(safe_get(config, ["polish", "enabled"], False)):
         assembly_fasta_path = safe_get(config, ["polish", "assembly_fasta"], None)
-        if assembly_fasta_path and Path(assembly_fasta_path).exists():
-            polish_dir = root
+        if assembly_fasta_path:
+            if not Path(assembly_fasta_path).is_file():
+                raise SystemExit(f"polish.assembly_fasta: no such file: {assembly_fasta_path}")
             polished = run_global_polish(config, Path(assembly_fasta_path), root)
             print(f"[2/9] Polish: {polished}")
-            print(
-                "      Next: annotate the polished FASTA with MitoFinder, then set "
-                "input.mitogenome to the resulting GenBank and re-run."
-            )
-        else:
-            print("[2/9] Polish: skipped (polish.assembly_fasta not set or not found)")
+            print("      The run stops here. Annotate the polished FASTA with MitoFinder, "
+                  "set input.mitogenome to the resulting GenBank and polish.enabled to "
+                  "false, and run again.")
+            return
+        print("[2/9] Polish: skipped (polish.assembly_fasta not set)")
     else:
         print("[2/9] Polish: disabled")
 
     annotated_gb = config["input"]["mitogenome"]
+    original_gb = annotated_gb   # the annotator's file, beside its ARWEN output
     print(f"[3/9] MitoFinder annotation: {annotated_gb}")
 
     # A circular molecule is rotated to project.rotate_to BEFORE any step that reads
@@ -170,7 +186,7 @@ def cmd_run(args):
             record_mitfi, fmt_mitfi = read_record(annotated_gb)
             audit_mitfi = apply_mitfi_fallback(
                 record_mitfi, mitfi_jar, genetic_code, mitfi_dir, expected_trna,
-                source_gb=annotated_gb,
+                source_gb=original_gb,
             )
             with open(mitfi_dir / "audit.json", "w", encoding="utf-8") as fh:
                 json.dump(audit_mitfi, fh, indent=2)
@@ -273,16 +289,7 @@ def cmd_run(args):
         fm_step = safe_get(config, ["output", "step_dirs", "final_molecule"], "07_final_molecule")
         fm_dir = ensure_dir(root / fm_step)
         fm_input = Path(config["input"]["mitogenome"])
-        fm_cfg = safe_get(config, ["final_molecule"], {}) or {}
-        fm_out = run_final_molecule_preparation(
-            config,
-            fm_input,
-            fm_dir,
-            at_window_size=int(fm_cfg.get("at_window_size", 500)),
-            at_min_pct=float(fm_cfg.get("at_min_pct", 85.0)),
-            at_min_len=int(fm_cfg.get("at_min_len", 500)),
-            expected_length=fm_cfg.get("expected_length"),
-        )
+        fm_out = _final_molecule(config, fm_input, fm_dir)
         print(f"[9/9] Final molecule: {fm_out}")
     else:
         print("[9/9] Final molecule preparation: disabled")
@@ -294,10 +301,6 @@ def cmd_run(args):
 
     print("\nMain outputs:")
     print(f"  {logs / 'tool_check.tsv'}")
-    if polish_dir is not None:
-        step_name = safe_get(config, ["output", "step_dirs", "polish"], "01_polish")
-        print(f"  {root / step_name / 'audit_log.jsonl'}")
-        print(f"  {root / step_name / 'polished.fasta'}")
     if mitfi_enabled and mitfi_jar is not None and mitfi_jar.exists():
         mitfi_out_dir = root / "03_mitfi_fallback"
         print(f"  {mitfi_out_dir / 'audit.json'}")

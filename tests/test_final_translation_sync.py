@@ -71,7 +71,7 @@ def main():
     rec = build_record()
     nd2 = next(f for f in rec.features if f.type == "CDS" and f.qualifiers["gene"] == ["ND2"])
     _apply_to_record(rec, "ND2", int(nd2.location.start), int(nd2.location.end), 1,
-                     ND2_NEW, True, TT)
+                     ND2_NEW, TT)
 
     failures = []
     with tempfile.TemporaryDirectory() as tmp:

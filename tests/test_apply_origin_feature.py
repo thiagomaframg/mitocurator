@@ -36,7 +36,7 @@ for strand in (1, -1):
         SeqFeature(trna, type="tRNA", qualifiers={"product": ["tRNA-Leu"]}),
         SeqFeature(FeatureLocation(100, 160, strand=1), type="CDS", qualifiers={"gene": ["ND4L"]}),
     ]
-    _apply_to_record(rec, "ND4L", 100, 160, 1, "C" * 63, True, 5)   # +3 nt
+    _apply_to_record(rec, "ND4L", 100, 160, 1, "C" * 63, 5)   # +3 nt
     t = next(f for f in rec.features if f.type == "tRNA")
     c = next(f for f in rec.features if f.type == "CDS")
     tag = "+" if strand == 1 else "-"

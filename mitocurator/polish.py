@@ -29,7 +29,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from .utils import safe_get, ensure_dir
+from .utils import ensure_dir, run_pipeline, safe_get, tool
 
 _ROUNDS = 2
 _BAM_EXCLUDE_FLAGS = 2308   # unmapped (4) + secondary (256) + supplementary (2048)
@@ -69,6 +69,8 @@ def run_global_polish(
 
     if audit_log is None:
         audit_log = step_dir / "audit_log.jsonl"
+    # Left by an earlier run, it would pass for this one's if this one failed.
+    (step_dir / "polished.fasta").unlink(missing_ok=True)
 
     polish_cfg = safe_get(config, ["polish"], {}) or {}
     hifi_cfg   = safe_get(polish_cfg, ["hifi"],     None) or {}
@@ -150,14 +152,18 @@ def _run_polish_round(
     norm_vcf = round_dir / "norm.vcf.gz"
     filt_vcf = round_dir / "filtered.vcf.gz"
 
-    subprocess.run(["samtools", "faidx", str(ref_local)], check=True)
+    subprocess.run([tool("samtools"), "faidx", str(ref_local)], check=True)
+    # A rerun must not mix its files with the indexes of the earlier one.
+    for old in (bam, raw_vcf, norm_vcf, filt_vcf):
+        for suffix in ("", ".bai", ".csi"):
+            Path(f"{old}{suffix}").unlink(missing_ok=True)
 
     cmds: list[str] = []
 
     map_cmds = _map_reads(ref_local, reads, technology, bam, params, bwa_bin)
     cmds.extend(map_cmds)
 
-    subprocess.run(["samtools", "index", str(bam)], check=True)
+    subprocess.run([tool("samtools"), "index", str(bam)], check=True)
     mean_depth = _mean_depth(bam)
 
     vcf_cmds = _call_and_filter(ref_local, bam, raw_vcf, norm_vcf, filt_vcf, params)
@@ -166,10 +172,9 @@ def _run_polish_round(
     ambiguous   = _get_ambiguous_sites(norm_vcf)
     n_var, vtyp = _count_variants(filt_vcf)
 
-    cons_cmd = f"bcftools consensus -f {ref_local} {filt_vcf} > {ref_out}"
-    subprocess.run(cons_cmd, shell=True, check=True)
-    cmds.append(cons_cmd)
-    subprocess.run(["samtools", "faidx", str(ref_out)], check=True)
+    cmds.append(run_pipeline(
+        [tool("bcftools"), "consensus", "-f", ref_local, filt_vcf], stdout=ref_out))
+    subprocess.run([tool("samtools"), "faidx", str(ref_out)], check=True)
 
     len_after = _assembly_len(ref_out)
 
@@ -204,26 +209,16 @@ def _map_reads(
     mapq    = params["min_mapq"]
     cmds    = []
 
+    view = [tool("samtools"), "view", "-b", "-q", mapq, "-F", _BAM_EXCLUDE_FLAGS]
+    sort = [tool("samtools"), "sort", "-o", bam_out]
     if technology == "illumina":
         r1, r2 = reads
-        idx_cmd = f"{bwa_bin} index {ref_local}"
-        subprocess.run(idx_cmd, shell=True, check=True)
-        cmds.append(idx_cmd)
-        map_cmd = (
-            f"{bwa_bin} mem -t {threads} {ref_local} {r1} {r2}"
-            f" | samtools view -b -q {mapq} -F {_BAM_EXCLUDE_FLAGS}"
-            f" | samtools sort -o {bam_out}"
-        )
+        cmds.append(run_pipeline([bwa_bin, "index", ref_local]))
+        mapper = [bwa_bin, "mem", "-t", threads, ref_local, r1, r2]
     else:
-        reads_str = " ".join(str(p) for p in (reads if isinstance(reads, list) else [reads]))
-        map_cmd = (
-            f"minimap2 -ax map-hifi -t {threads} {ref_local} {reads_str}"
-            f" | samtools view -b -q {mapq} -F {_BAM_EXCLUDE_FLAGS}"
-            f" | samtools sort -o {bam_out}"
-        )
-
-    subprocess.run(map_cmd, shell=True, check=True)
-    cmds.append(map_cmd)
+        mapper = [tool("minimap2"), "-ax", "map-hifi", "-t", threads, ref_local,
+                  *(reads if isinstance(reads, list) else [reads])]
+    cmds.append(run_pipeline(mapper, view, sort))
     return cmds
 
 
@@ -243,28 +238,21 @@ def _call_and_filter(
     min_q  = params["min_qual"]
     cmds   = []
 
-    mp_cmd = (
-        f"bcftools mpileup -Ou -f {ref_local}"
-        f" -q {mapq} -Q {baseq} -d 1000000 -a FORMAT/DP,FORMAT/AD"
-        f" {bam}"
-        f" | bcftools call --ploidy 1 -mv -Oz -o {raw_vcf}"
-    )
-    subprocess.run(mp_cmd, shell=True, check=True)
-    cmds.append(mp_cmd)
-    subprocess.run(["bcftools", "index", str(raw_vcf)], check=True)
+    bcftools = tool("bcftools")
+    cmds.append(run_pipeline(
+        [bcftools, "mpileup", "-Ou", "-f", ref_local, "-q", mapq, "-Q", baseq,
+         "-d", 1000000, "-a", "FORMAT/DP,FORMAT/AD", bam],
+        [bcftools, "call", "--ploidy", 1, "-mv", "-Oz", "-o", raw_vcf]))
+    subprocess.run([bcftools, "index", "-f", str(raw_vcf)], check=True)
 
-    norm_cmd = f"bcftools norm -f {ref_local} -Oz -o {norm_vcf} {raw_vcf}"
-    subprocess.run(norm_cmd, shell=True, check=True)
-    cmds.append(norm_cmd)
-    subprocess.run(["bcftools", "index", str(norm_vcf)], check=True)
+    cmds.append(run_pipeline(
+        [bcftools, "norm", "-f", ref_local, "-Oz", "-o", norm_vcf, raw_vcf]))
+    subprocess.run([bcftools, "index", "-f", str(norm_vcf)], check=True)
 
-    filt_cmd = (
-        f'bcftools filter -i "QUAL>={min_q} && INFO/DP>={min_dp}"'
-        f" -Oz -o {filt_vcf} {norm_vcf}"
-    )
-    subprocess.run(filt_cmd, shell=True, check=True)
-    cmds.append(filt_cmd)
-    subprocess.run(["bcftools", "index", str(filt_vcf)], check=True)
+    cmds.append(run_pipeline(
+        [bcftools, "filter", "-i", f"QUAL>={min_q} && INFO/DP>={min_dp}",
+         "-Oz", "-o", filt_vcf, norm_vcf]))
+    subprocess.run([bcftools, "index", "-f", str(filt_vcf)], check=True)
 
     return cmds
 
@@ -281,7 +269,7 @@ def _get_ambiguous_sites(
     These sites are NOT corrected by bcftools --ploidy 1 (which forces a single
     allele call), but are preserved here as a forensic trail for NUMT investigation.
     """
-    cmd = ["bcftools", "query", "-f", r"%CHROM\t%POS\t%REF\t%ALT[\t%AD]\n", str(norm_vcf)]
+    cmd = [tool("bcftools"), "query", "-f", r"%CHROM\t%POS\t%REF\t%ALT[\t%AD]\n", str(norm_vcf)]
     r = subprocess.run(cmd, capture_output=True, text=True, check=True)
     sites: list[dict] = []
     for line in r.stdout.splitlines():
@@ -311,7 +299,7 @@ def _get_ambiguous_sites(
 
 
 def _count_variants(filt_vcf: Path) -> tuple[int, dict]:
-    cmd = ["bcftools", "query", "-f", r"%REF\t%ALT\n", str(filt_vcf)]
+    cmd = [tool("bcftools"), "query", "-f", r"%REF\t%ALT\n", str(filt_vcf)]
     r   = subprocess.run(cmd, capture_output=True, text=True, check=True)
     counts = {"SNP": 0, "INS": 0, "DEL": 0, "MNP": 0}
     for line in r.stdout.splitlines():
@@ -334,7 +322,7 @@ def _count_variants(filt_vcf: Path) -> tuple[int, dict]:
 
 def _mean_depth(bam: Path) -> float:
     r = subprocess.run(
-        ["samtools", "depth", "-aa", str(bam)],
+        [tool("samtools"), "depth", "-aa", str(bam)],
         capture_output=True, text=True, check=True,
     )
     depths = []
@@ -362,22 +350,27 @@ def _resolve_reads_hifi(hifi_cfg: dict) -> list[str]:
     if v is None:
         return []
     paths = [str(p) for p in (v if isinstance(v, list) else [v])]
-    return [p for p in paths if Path(p).exists()]
+    for p in paths:
+        if not Path(p).is_file():
+            raise FileNotFoundError(f"polish.hifi.reads: no such file: {p}")
+    return paths
 
 
 def _resolve_reads_illumina(illum_cfg: dict) -> tuple[Optional[Path], Optional[Path]]:
     r1 = illum_cfg.get("r1")
     r2 = illum_cfg.get("r2")
-    if r1 and r2 and Path(r1).exists() and Path(r2).exists():
-        return Path(r1), Path(r2)
-    return None, None
+    if not r1 and not r2:
+        return None, None
+    for key, value in (("r1", r1), ("r2", r2)):
+        if not value or not Path(value).is_file():
+            raise FileNotFoundError(f"polish.illumina.{key}: no such file: {value}")
+    return Path(r1), Path(r2)
 
 
 def _find_bwa() -> str:
-    if shutil.which("bwa-mem2"):
-        return "bwa-mem2"
-    if shutil.which("bwa"):
-        return "bwa"
+    for name in ("bwa-mem2", "bwa"):
+        if shutil.which(tool(name)):
+            return tool(name)
     raise RuntimeError("Neither bwa-mem2 nor bwa found in PATH; install one to use Illumina polishing")
 
 
@@ -410,18 +403,18 @@ def _tool_versions(technology: str, bwa_bin: str | None = None) -> dict:
             return "unknown"
 
     versions = {
-        "samtools": _v(["samtools", "--version"], lambda s: s.split("\n")[0].split()[-1]),
-        "bcftools": _v(["bcftools", "--version"], lambda s: s.split("\n")[0].split()[-1]),
+        "samtools": _v([tool("samtools"), "--version"], lambda s: s.split("\n")[0].split()[-1]),
+        "bcftools": _v([tool("bcftools"), "--version"], lambda s: s.split("\n")[0].split()[-1]),
     }
     if technology == "illumina" and bwa_bin:
-        if bwa_bin == "bwa-mem2":
+        if Path(bwa_bin).name == "bwa-mem2":
             versions["bwa-mem2"] = _v(
-                ["bwa-mem2", "version"],
+                [bwa_bin, "version"],
                 lambda s: s.strip().split("\n")[-1].strip(),
             )
         else:
             versions["bwa"] = _v(
-                ["bwa"],
+                [bwa_bin],
                 lambda s: next(
                     (l.split()[-1] for l in s.split("\n") if "Version" in l),
                     "unknown",
@@ -429,7 +422,7 @@ def _tool_versions(technology: str, bwa_bin: str | None = None) -> dict:
             )
     else:
         versions["minimap2"] = _v(
-            ["minimap2", "--version"],
+            [tool("minimap2"), "--version"],
             lambda s: s.strip().split()[0],
         )
     return versions

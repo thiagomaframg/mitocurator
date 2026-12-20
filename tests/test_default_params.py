@@ -11,8 +11,8 @@ behaviour-preserving: a key whose *absence* means something must not be in the
 asset. project.genetic_code is read with a default of 5 in three modules and with
 no default in final_molecule_preparation, where its absence has to raise; putting
 5 in the asset would silence that. Same for project.gb_division, tools.mitfi_jar
-and the polish read paths — and for local_consensus.apply_genes, whose absence is
-what means "every candidate that passes the gates".
+and the polish read paths — and for local_consensus.apply_genes and
+approved_candidates, whose absence makes apply refuse to run.
 
 Criterion: every default in the asset equals the code's literal, no sentinel key
 is in the asset, and the merge resolves the four cases that matter.
@@ -50,9 +50,10 @@ SENTINELS = [
     ["reads", "clr"],
     ["reads", "illumina_r1"],
     ["reads", "illumina_r2"],
-    # Absence means "every candidate that passes the gates". A value here would
-    # restrict every apply run to those genes, silently.
+    # Absence makes apply refuse to run. A value here would approve genes or
+    # candidates nobody listed.
     ["local_consensus", "apply_genes"],
+    ["local_consensus", "approved_candidates"],
 ]
 
 # First argument of safe_get → the config path it is relative to.

@@ -37,7 +37,7 @@ signal, so giving them a default would hide a real problem.
 | `tools.mitfi_jar` | the tRNA re-annotation step is skipped with a warning. MiTFi is a jar, and there is no canonical path for a jar |
 | `polish.assembly_fasta`, `polish.hifi.reads`, `polish.illumina.r1`/`r2` | the optional polish step does not run |
 | the read paths under `reads` | the repair step has no evidence and logs `SKIPPED_NO_READS` |
-| `local_consensus.apply_genes` | `apply` writes every candidate that passes the gates — the behaviour you want until you have reviewed a `suggest` run. A default here would silently restrict every run to one list of genes |
+| `local_consensus.apply_genes`, `local_consensus.approved_candidates` | `apply` refuses to start: it writes only what was listed and reviewed |
 
 ---
 
@@ -170,10 +170,11 @@ reads:
 `technology` picks the minimap2 preset: `hifi` → `-ax map-hifi`, `ont` →
 `-ax map-ont`, `clr` → `-ax map-pb`, `illumina` → `-ax sr`.
 
-The **key name has to match**: the read paths are read from `hifi`, `ont`, `clr`,
-`illumina_r1` and `illumina_r2`, and nothing else. A path under any other key is
-silently ignored, which looks exactly like having no reads at all. Several keys
-can be set at once, and each may hold a list.
+The reads are those of `technology`: the key of the same name, or `illumina_r1`
+and `illumina_r2`, each of which may hold a list. A file that does not exist is an
+error, and so is setting the key of a second technology: the two would be mapped
+with one preset. A path under any other key is ignored, which looks exactly like
+having no reads at all.
 
 ## `tools`
 
@@ -201,7 +202,8 @@ tools:                        # defaults: each tool is looked up on PATH by name
 ```
 
 A value with no `/` in it is looked up on `PATH`; a value with a `/` is used as a
-path and has to exist. `check-tools` reports each one.
+path and has to be an executable file. `check-tools` reports each one, and the
+same value is what the run calls.
 
 `arwen` is expected to be missing on most installs and MiTFi is preferred for
 tRNAs anyway: ARWEN over-predicts them.
@@ -415,37 +417,42 @@ local_consensus:
 | `suggest` *(default)* | candidate FASTAs + audit log. **The sequence is untouched.** |
 | `apply` | applies the candidates that pass the gates and writes `repaired.gb` |
 
-The intended loop is suggest → review `audit_log.jsonl` → apply. By default
-`apply` writes **every** candidate that passes the gates, so switching the mode
-with nothing else changed means accepting all of them at once; `apply_genes`
-below is how you accept them one at a time. See
+The intended loop is suggest → review `audit_log.jsonl` → apply, and `apply`
+needs to be told what was reviewed (below). Switching the mode and nothing else
+stops the run with an error. Any other value of `mode` is an error too. See
 [reviewing the audit log](reviewing-the-audit-log.md).
 
-### `apply_genes` — the per-gene approval list
+### `apply_genes` and `approved_candidates` — what `apply` may write
 
 ```yaml
 local_consensus:
   mode: apply
-  apply_genes: [ND4, ND2]
+  apply_genes: [ND4, ND2]                     # or: all
+  approved_candidates: [c3f2a9c1b44de0a17, c9a0b51e2d7c4f860]
 ```
 
-The genes `apply` has permission to write. **Absent, or an empty list, means
-every candidate that passes the gates** — the default, and what you want before
-you have reviewed anything. Gene names go through the same normalisation as the
-rest of the pipeline, so `COI` and `COX1`, `cob` and `CYTB`, are the same entry.
+`apply` needs both keys.
 
-This is what turns `apply` from one decision into one decision per gene: review
-the `suggest` run, list the candidates you accepted, and run `apply`. A gene left
-out of the list is still built, still measured and still written to the audit log,
-with `action: NOT_SELECTED` and its candidate FASTA on disk — the refusal is
-documented, not erased, and a later run can add the gene to the list without
-redoing the review.
+- `apply_genes` is the list of genes it has permission to write, or `all`. An
+  empty list means **none**. Gene names go through the same normalisation as the
+  rest of the pipeline, so `COI` and `COX1`, `cob` and `CYTB`, are the same entry.
+- `approved_candidates` holds the `candidate_id` of each candidate you reviewed in
+  a `suggest` run (column `candidate_id` of `summary.tsv`, and
+  `candidate.candidate_id` in the audit log). The id covers the gene, the strand,
+  the bases replaced and the bases written. A candidate that the `apply` run
+  builds differently — other reads, another reference, another assembly — has
+  another id, is logged as `NOT_APPROVED` and is not written.
 
-The key has no default in the asset, deliberately: a value there would restrict
-every run to those genes without anyone asking for it.
+A gene left out of `apply_genes` is logged as `NOT_SELECTED`. In both cases the
+candidate is still built, measured and written to the audit log, with its FASTA on
+disk.
 
-You do not have to write the list by hand: the `report.html` of a `suggest` run
+You do not have to write the lists by hand: the `report.html` of a `suggest` run
 has a checkbox per SUGGEST candidate and writes this config for you.
+
+`apply_without_review: true` waives `approved_candidates`, for benchmarks and
+other runs where nothing is reviewed. Each applied entry then records
+`approval: waived (apply_without_review)` in the audit log.
 
 ### Mapping and the read filters
 
@@ -500,7 +507,8 @@ Evaluated in this order; the first that matches decides.
 | `min_identity_pct` | 70.0: protein identity against the reference |
 | — | the gene must be locatable in the assembly, or there is nowhere to splice |
 | — | the candidate must not be **worse than the annotation it replaces** (`REJECTED_WORSE_THAN_ANNOTATION`) |
-| `apply_genes` | in `apply` mode, the gene must be on the approval list, if there is one (`NOT_SELECTED`) |
+| — | in `COORD_SHIFT`, the new CDS must begin with a start codon and end with a stop or a truncated `T`/`TA` (`REJECTED_INVALID_ENDS`) |
+| `apply_genes`, `approved_candidates` | in `apply` mode, the gene must be listed (`NOT_SELECTED`) and the candidate reviewed (`NOT_APPROVED`) |
 
 The worse-than-annotation gate is the only one that measures the candidate
 against something other than the reference alone, and it has two rulers. The
@@ -578,9 +586,13 @@ translate as well as the right one. The reads are mapped to the whole molecule
 (once per run, only if needed). At each place where the candidate differs from the
 stretch it replaces (differences within 20 nt together, ±30 nt), every read that
 spans it counts for the version it is closer to, or for neither on a tie. Unless,
-at every such place, more than half of all those reads are closer to the candidate,
-the outcome is `REJECTED_READS_DISAGREE`; a place no read spans refuses it too. The
-counts are in `evidence.read_support`. Candidates from the reads path are not checked this way.
+at every such place, at least `min_depth` reads span it and more than half of them are
+closer to the candidate, the outcome is `REJECTED_READS_DISAGREE`. A read counts
+once, and only if mapped with `min_mapping_quality` or better. The counts are in
+`evidence.read_support`. Candidates from the reads path are not checked this way.
+The other read counts of a racon candidate (`reads_fetched_from_bam`,
+`reads_used_in_mafft` and the like) count copies of the consensus, not reads, and
+the report says so.
 
 Needs `racon` on the PATH and exactly one reads file. Measured on HiFi and ONT
 only; Illumina and CLR are untested. The consensus is a majority vote, so it

@@ -51,7 +51,7 @@ for start0 in (0, 100):
             SeqFeature(FeatureLocation(start0 + 50, start0 + 80, strand=1), type="tRNA"),
             SeqFeature(two, type="misc_RNA"),
         ]
-        _apply_to_record(rec, "COX1", start0, end0, 1, "C" * (60 + delta), True, 5)
+        _apply_to_record(rec, "COX1", start0, end0, 1, "C" * (60 + delta), 5)
         by = {f.type: f for f in rec.features}
         tag = f"start0={start0} delta={delta:+d}"
         check(f"gene of the repaired CDS keeps its start, {tag}",

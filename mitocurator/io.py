@@ -15,7 +15,11 @@ def infer_format(path: str | Path) -> str:
 
 def read_record(path: str | Path):
     fmt = infer_format(path)
-    return next(SeqIO.parse(str(path), fmt)), fmt
+    records = list(SeqIO.parse(str(path), fmt))
+    if len(records) != 1:
+        raise ValueError(f"{path} holds {len(records)} records; MitoCurator curates one "
+                         "molecule per run")
+    return records[0], fmt
 
 def write_record(record, path: str | Path, fmt: str):
     SeqIO.write(record, str(path), fmt)
