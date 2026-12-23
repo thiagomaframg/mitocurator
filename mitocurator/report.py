@@ -385,15 +385,21 @@ def write_report(config: dict, config_path: Path, root: Path,
         racon = ev.get("candidate_source") == "racon_consensus"
         count = ("<b>racon consensus route:</b> the numbers below count copies of the "
                  "consensus (pseudoreads), not reads. Pseudoreads" if racon else "reads")
+        in_mafft = ev.get("reads_used_in_mafft", "—")
+        filled = "".join(f", {f['run_nt']} Ns bridged by {f['filled_nt']} nt from read pairs"
+                         for f in ev.get("n_runs_filled", []))
+        chosen = (f"chosen by mapping, in MAFFT {in_mafft}{filled}"
+                  if ev.get("read_selection") == "mapping" else
+                  f"with a tblastn hit "
+                  f"{ev.get('reads_with_tblastn_hit', '—')}, passing the stop filter "
+                  f"{ev.get('reads_passing_stop_filter', '—')}, in MAFFT {in_mafft}; "
+                  f"read identity cutoff {ev.get('reads_pident_cutoff', '—')}% "
+                  f"({E(str(ev.get('pident_cutoff_method', '—')))}), "
+                  f"{ev.get('reads_discarded_low_pident', '—')} reads below it")
         cards.append(
             f"<details id='g-{E(g)}' class='card'><summary><b>{E(a['gene'])}</b> · "
             f"<span class='pill {cls}'>{E(act)}</span> · {src}</summary>"
-            f"<p class='sub'>{count} fetched {ev.get('reads_fetched_from_bam', '—')}, with a tblastn hit "
-            f"{ev.get('reads_with_tblastn_hit', '—')}, passing the stop filter "
-            f"{ev.get('reads_passing_stop_filter', '—')}, in MAFFT {ev.get('reads_used_in_mafft', '—')}; "
-            f"read identity cutoff {ev.get('reads_pident_cutoff', '—')}% "
-            f"({E(str(ev.get('pident_cutoff_method', '—')))}), "
-            f"{ev.get('reads_discarded_low_pident', '—')} reads below it</p>"
+            f"<p class='sub'>{count} fetched {ev.get('reads_fetched_from_bam', '—')}, {chosen}</p>"
             f"{aln or '<p class=sub>no alignment: reference or candidate missing</p>'}</details>")
 
     # reference provenance

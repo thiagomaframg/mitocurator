@@ -115,6 +115,15 @@ tells you what the evidence really was:
   subsample is random with a fixed seed — not chosen by where each read sits
   along the gene.
 
+`read_selection: "mapping"` marks a gene whose Illumina reads were chosen by where they
+map ([configuration](configuration.md#mapping-and-the-read-filters)). The two middle
+filters did not run, so `reads_with_tblastn_hit` and `reads_passing_stop_filter` are
+null and there is no identity cutoff. `n_runs_filled` lists the runs of Ns the reads
+crossed: `region_pos` is the 0-based position in the region before any run was filled,
+`run_nt` the Ns written in the assembly and `filled_nt` the bases found. When the two
+lengths differ, the assembly had the wrong size for the gap, and the change of length is
+worth checking.
+
 `pident_cutoff_method` says how the NUMT filter drew its line:
 
 | | |

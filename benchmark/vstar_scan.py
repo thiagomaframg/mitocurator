@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Corrected truth V* from the reads: vstar_scan.py <V.fasta> <hifi.fastq.gz> <ont.fastq.gz> <outdir>
+"""Corrected truth V* from the reads: vstar_scan.py <V.fasta> <hifi.fastq.gz> <ont.fastq.gz | -> <outdir>
 
 Candidate = allele (substitution, insertion or deletion) in >= 90 % of >= 20 HiFi reads.
 Applied if ONT carries the same allele in >= 50 % of its reads; an indel of the base of a
-homopolymer (run >= 3) is decided by HiFi alone. The molecule is circular: V is also
+homopolymer (run >= 3) is decided by HiFi alone, and
+so is every allele when there is no ONT (-). The molecule is circular: V is also
 scanned rotated by half, and each position is read from the copy where it is central.
 Writes corrections_scan.tsv, Vstar.fasta and depth.tsv (aligned bases / length of V).
 """
@@ -102,8 +103,10 @@ def main():
     work.mkdir(exist_ok=True)
     v = "".join(Path(vfa).read_text().split("\n")[1:]).upper()
     cols, depth = {}, {}
+    cols["ont"] = {p: (0, collections.Counter()) for p in range(len(v))}
     for tech, reads in (("hifi", hifi), ("ont", ont)):
-        cols[tech], depth[tech] = circular_pileup(v, reads, tech, work)
+        if reads != "-":
+            cols[tech], depth[tech] = circular_pileup(v, reads, tech, work)
     (out / "depth.tsv").write_text("".join(f"{t}\t{d:.1f}\n" for t, d in depth.items()))
 
     rows = []
@@ -114,7 +117,7 @@ def main():
                 continue
             od, oc = cols["ont"][p]
             hp = allele[0] in "+-" and homopolymer(v, p, allele)
-            ok = hp or (od > 0 and oc[allele] / od >= ONT_FRAC)
+            ok = ont == "-" or hp or (od > 0 and oc[allele] / od >= ONT_FRAC)
             rows.append((p, allele, k, d, round(k / d, 2), oc[allele], od,
                          round(oc[allele] / od, 2) if od else 0, hp, ok))
 

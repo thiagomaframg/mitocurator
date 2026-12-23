@@ -176,6 +176,10 @@ error, and so is setting the key of a second technology: the two would be mapped
 with one preset. A path under any other key is ignored, which looks exactly like
 having no reads at all.
 
+Trim the adapters from Illumina reads first. The pipeline uses only the aligned part
+of each read, so leftover adapter does not reach the consensus, but a read that is
+mostly adapter does not map and its depth is lost.
+
 ## `tools`
 
 ```yaml
@@ -458,6 +462,25 @@ other runs where nothing is reviewed. Each applied entry then records
 
 `flank_bp` is the context added around the gene before mapping. `min_mq` is the
 mapping-quality floor (`samtools view -q`).
+
+**Illumina reads of a gene located in the assembly are chosen by mapping.** The aligned
+part of every read that maps to the region with `min_mq` or better is used, and the
+consensus is cut to the gene plus 15 nt on each side. `max_stops_in_read`,
+`min_read_pident` and `pident_valley_ratio` do not apply: a 150 nt read covers about
+45 aa, so its identity to the reference protein says how conserved that stretch is,
+not where the read comes from. Nothing filters nuclear copies here except the mapping
+quality and the majority vote. For Illumina, the search that locates the gene is repeated
+without the BLAST low-complexity filter (SEG) when it finds nothing: the filter can mask
+most of an A+T-rich protein such as ND6. A gene that is still not located goes through the
+protein filters below.
+
+In the same case, a run of 21 or more Ns in the region is crossed before the reads are
+mapped. The mapped reads and their mates are followed 31 bases at a time from one edge
+of the run to the other, by `min_depth` and `maj_freq`, whatever the written length of
+the run. The bases found only give the reads something to map to: the candidate is
+still their consensus. A run is left as Ns where the reads disagree, run out or
+repeat, or with fewer than 31 known bases on either side. A gene missing from the
+assembly is not recovered this way.
 
 `max_stops_in_read` is the per-read coding-integrity filter: how many internal
 stops a read may carry and still vote. It is sensitive to the technology's error

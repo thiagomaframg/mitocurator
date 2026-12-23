@@ -123,10 +123,10 @@ def safe_get(d: Dict[str, Any], keys: List[str], default=None):
 
 
 def _run_tblastn(protein_fa: Path, genome_fa: Path, genetic_code: int,
-                 out_tsv: Path, threads: int, evalue: float) -> str:
+                 out_tsv: Path, threads: int, evalue: float, seg: bool = True) -> str:
     return run_pipeline([
         tool("tblastn"), "-query", protein_fa, "-subject", genome_fa,
-        "-db_gencode", genetic_code, "-evalue", evalue,
+        "-db_gencode", genetic_code, "-evalue", evalue, *([] if seg else ["-seg", "no"]),
         "-outfmt", 6, "-num_threads", threads, "-out", out_tsv])
 
 

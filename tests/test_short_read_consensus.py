@@ -12,6 +12,15 @@ Covers the two defects that blocked technology: illumina:
   2. _extract_reads_from_bam deduplicated by QNAME, which paired-end mates share,
      discarding one mate of every pair. Criterion: both mates survive, under
      distinct ids.
+
+  3. The protein search dropped the short reads of divergent stretches. Illumina reads
+     are now taken by mapping, without soft-clipped ends, and the consensus is cut to
+     the gene. Criterion: the same gene +- 15 nt comes out exact on either strand, ends
+     included, with adapter on a third of the reads.
+
+  4. Runs of N longer than a read reaches into had no support. Criterion: a 180 nt run is
+     crossed exactly by the reads and their mates, whatever its written length, and one
+     without reads is left as it was.
 """
 import random
 import subprocess
@@ -19,7 +28,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from mitocurator.local_consensus import _extract_reads_from_bam, _mafft_consensus
+from mitocurator.local_consensus import (_extract_reads_from_bam, _fill_n_runs, _mafft_consensus,
+                                         _mapped_reads)
 
 GENE_NT   = 1143
 FLANK     = 200
@@ -84,6 +94,70 @@ def test_consensus(tmp: Path) -> list[str]:
     return failures
 
 
+def test_mapped_reads_window(tmp: Path) -> list[str]:
+    rng = random.Random(7)
+    _gene, truth, assembly = build_case(rng)
+    adapter = "AGATCGGAAGAGCACACGTCTGAACTCCAGTCAC"
+    reads = [r + adapter if i % 3 == 0 else r
+             for i, r in enumerate(simulate_reads(truth, 101, 40, rng))]
+    comp = str.maketrans("ACGT", "TGCA")
+    failures = []
+    for strand in (1, -1):
+        d = tmp / f"window_{strand}"
+        d.mkdir(parents=True, exist_ok=True)
+        # reads are mapped to the plus strand; the anchor is in the coding orientation
+        plus = assembly if strand == 1 else assembly.translate(comp)[::-1]
+        (d / "plus.fa").write_text(f">region_TEST\n{plus}\n")
+        (d / "region.fa").write_text(f">region_TEST\n{assembly}\n")
+        (d / "reads.fa").write_text("".join(f">r{i}\n{r}\n" for i, r in enumerate(reads)))
+        subprocess.run(f"minimap2 -ax sr {d}/plus.fa {d}/reads.fa 2>/dev/null | "
+                       f"samtools sort -o {d}/r.bam - && samtools index {d}/r.bam",
+                       shell=True, check=True)
+        cons, *_ = _mafft_consensus(
+            _mapped_reads(d / "r.bam", "region_TEST", strand), d / "region.fa", d, 8,
+            GAP_THR, MAJ_FREQ, MIN_DEPTH, 500, (FLANK - 15, FLANK + GENE_NT + 1 + 15))
+        ok = cons == truth[FLANK - 15:FLANK + GENE_NT + 15]
+        print(f"{'OK  ' if ok else 'FAIL'} mapped reads, strand {strand}: {len(cons)} nt")
+        if not ok:
+            failures.append(f"WINDOW strand {strand}: {len(cons)} nt, Ns={cons.count('N')}")
+    return failures
+
+
+def test_fill_n_runs(tmp: Path) -> list[str]:
+    """180 nt under Ns, read pairs of 150 nt: crossed exactly, also when the run has
+    another length than the bases it hides; a run whose reads are missing stays."""
+    rng = random.Random(7)
+    _gene, truth, _ = build_case(rng)
+    s, e = 600, 780
+    comp = str.maketrans("ACGT", "TGCA")
+    adapter = "AGATCGGAAGAGCACACGTCTGAACTCCAGTCAC"
+    starts = [rng.randint(0, len(truth) - 350) for _ in range(400)]
+    failures = []
+    for name, run_len, hole in (("same", 180, False), ("short", 100, False),
+                                ("no_reads", 180, True)):
+        d = tmp / f"fill_{name}"
+        d.mkdir(parents=True, exist_ok=True)
+        region = d / "region.fa"
+        before = f">region_TEST\n{truth[:s]}{'N' * run_len}{truth[e:]}\n"
+        region.write_text(before)
+        with open(d / "r1.fa", "w") as f1, open(d / "r2.fa", "w") as f2:
+            for i, a in enumerate(starts):
+                if hole and a < 700 < a + 350:
+                    continue
+                tail = adapter if i % 3 == 0 else ""
+                f1.write(f">p{i}\n{truth[a:a + 150]}{tail}\n")
+                f2.write(f">p{i}\n{truth[a + 200:a + 350].translate(comp)[::-1]}{tail}\n")
+        _cmds, fills = _fill_n_runs(region, [str(d / "r1.fa"), str(d / "r2.fa")],
+                                    "-ax sr", 4, 0, MIN_DEPTH, MAJ_FREQ)
+        ok = ((fills == [] and region.read_text() == before) if hole else
+              (fills == [(s, s + run_len, truth[s:e])]
+               and region.read_text().split("\n")[1] == truth))
+        print(f"{'OK  ' if ok else 'FAIL'} N run, {name}: {[(a, b, len(f)) for a, b, f in fills]}")
+        if not ok:
+            failures.append(f"FILL {name}: {[(a, b, len(f)) for a, b, f in fills]}")
+    return failures
+
+
 def test_paired_mates(tmp: Path) -> list[str]:
     ref  = "ACGT" * 50
     sam  = tmp / "pair.sam"
@@ -110,7 +184,7 @@ def test_paired_mates(tmp: Path) -> list[str]:
 def main():
     tmp = Path(sys.argv[1] if len(sys.argv) > 1 else "output_test/short_read")
     tmp.mkdir(parents=True, exist_ok=True)
-    failures = test_consensus(tmp) + test_paired_mates(tmp)
+    failures = test_consensus(tmp) + test_mapped_reads_window(tmp) + test_fill_n_runs(tmp) + test_paired_mates(tmp)
     print(f"\n{'TEST OK' if not failures else 'TEST FAILED'}")
     for f in failures:
         print(f"  - {f}")

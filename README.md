@@ -352,8 +352,14 @@ pre-repair state, which is what you want while reviewing candidates.
 - Annotation is not performed by MitoCurator: it starts from an annotated GenBank.
 - **Validation status.** The repair has been tested by injecting errors into PacBio HiFi
   and ONT datasets (scripts in [`benchmark/`](benchmark/)). **Illumina is experimental:**
-  it has not been validated against a truth set, so check every candidate against the
-  assembly and the reads. PacBio CLR is untested. The racon candidate did not meet
+  it was tested the same way on three species with HiFi and Illumina reads of the same
+  individual or line (*Bombus terrestris*, *Drosophila simulans*, *Heterocephalus glaber*)
+  and restored as many CDS as HiFi (0.0 to +5.8 percentage points). It missed one of the
+  three criteria set beforehand: in *H. glaber*, 119 of the 130 CDS repaired match the
+  deposited sequence (91.5%, for a minimum of 95%). All 11 differences are one CYTB
+  position where most reads disagree with that sequence, and HiFi differs there too. The
+  same species were used to develop the method. Check every candidate against the assembly
+  and the reads. PacBio CLR is untested. The racon candidate did not meet
   the acceptance criteria of a test on species not used to design it
   ([`benchmark/e6_case.sh`](benchmark/e6_case.sh)), so it stays off by default.
 - Polishing the raw assembly is a separate step: with `polish.enabled`, `run` stops after

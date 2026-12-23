@@ -4,7 +4,9 @@
 # Runs the MitoCurator code of this checkout (PYTHONPATH), with the tools of the
 # conda env "mitocurator" (fixed versions; check `tools` in the audit log).
 # MITFI_JAR must point to MiTFi's mitfi.jar. Optional, per dataset:
-#   GB_DIVISION (default INV), READS_TECH (hifi | ont | clr; default hifi),
+#   GB_DIVISION (default INV), READS_TECH (hifi | ont | clr | illumina; default hifi),
+#   READS_R2    second mates; with READS_TECH=illumina, <reads.fastq.gz> is the first ones
+#   TOPOLOGY    circular (default) | linear, THREADS (default 16)
 #   CONSENSUS_CANDIDATE  local_consensus.consensus_candidate: off (default) | rescue | rescue_detect
 #   CR_FLANKS   refinement.control_region_flanks as YAML, e.g. '[["tRNA-Pro", "tRNA-Phe"]]'
 #               (unset = the pipeline default, the Hymenoptera pair).
@@ -14,6 +16,13 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 # The config takes absolute paths, and the script changes directory before using it.
 abs() { echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"; }
 input_gb=$(abs "$input_gb") reads=$(abs "$reads") ref_gb=$(abs "$ref_gb")
+tech=${READS_TECH:-hifi}
+if [ "$tech" = illumina ]; then
+  reads_yaml="  illumina_r1: ${reads}
+  illumina_r2: $(abs "${READS_R2:?set READS_R2 to the second mates}")"
+else
+  reads_yaml="  ${tech}: ${reads}"
+fi
 mkdir -p "$outroot" && outroot=$(cd "$outroot" && pwd)
 run=$outroot/${label}_${mode}
 mkdir -p "$run"
@@ -22,7 +31,7 @@ cat > "$cfg" <<EOF
 project:
   name: ${label}_${mode}
   organism: "benchmark"
-  topology: circular
+  topology: ${TOPOLOGY:-circular}
   genetic_code: ${code}
   gb_division: ${GB_DIVISION:-INV}
   rotate_to: COX1
@@ -32,14 +41,14 @@ input:
 output:
   outdir: ${run}/out
 reads:
-  technology: ${READS_TECH:-hifi}
-  ${READS_TECH:-hifi}: ${reads}
+  technology: ${tech}
+${reads_yaml}
 tools:
   mitfi_jar: ${MITFI_JAR:?set MITFI_JAR to the path of mitfi.jar}
 local_consensus:
   enabled: true
   mode: ${mode}
-  threads: 16
+  threads: ${THREADS:-16}
   consensus_candidate: "${CONSENSUS_CANDIDATE:-off}"
   apply_genes: all
   apply_without_review: true

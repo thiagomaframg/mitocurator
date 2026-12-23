@@ -29,6 +29,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import uuid
@@ -153,6 +154,12 @@ OTHER_CDS_MAX_FRACTION = 0.5
 # ND4L having one codon less inside the gene. Replayed on its 12 genes,
 # margins of 3, 5 and 10 give the same lengths, those of the organelle assembly.
 READ_MARGIN_CODONS = 5
+
+# Word of the walk that crosses a run of Ns with short reads, and the shortest run it
+# is tried on: see _fill_n_runs. The run is one minimap2 -ax sr word (21); shorter ones
+# are spanned by the reads that map around them.
+FILL_KMER = 31
+FILL_MIN_RUN = 21
 
 # A candidate end whose first or last 20 nt are not in the molecule is placed by
 # aligning its END_ALIGN_NT nt (_candidate_footprint), each end on its own; an end
@@ -436,14 +443,22 @@ def repair_cds_local_consensus(
         prot_fa.write_text(f">{gene}\n{prot_seq}\n")
 
         tblastn_tsv = gene_dir / "tblastn.tsv"
-        tblastn_cmd = _run_tblastn(
-            prot_fa, genome_fa, genetic_code, tblastn_tsv, threads, ANCHOR_TBLASTN_EVALUE
-        )
-        coords = _best_tblastn_coords(tblastn_tsv, len(prot_seq))
-        coords_confirmed = (
-            coords is not None
-            and best_hit_coverage(tblastn_tsv, len(prot_seq)) >= ANCHOR_MIN_COV
-        )
+        cmds = []
+        # SEG masks the low-complexity stretches of the protein: ND6 of B. terrestris
+        # with a run of Ns had no hit. Short reads are chosen by the place of the gene,
+        # so for them the search is repeated without it. Not for long reads: the anchor
+        # also sets their identity floor, and without SEG the repair of ND6 of
+        # A. mellifera was lost (benchmark, 2026-12-23).
+        for seg in ((True, False) if technology == "illumina" else (True,)):
+            cmds.append(_run_tblastn(prot_fa, genome_fa, genetic_code, tblastn_tsv,
+                                     threads, ANCHOR_TBLASTN_EVALUE, seg))
+            coords = _best_tblastn_coords(tblastn_tsv, len(prot_seq))
+            coords_confirmed = (
+                coords is not None
+                and best_hit_coverage(tblastn_tsv, len(prot_seq)) >= ANCHOR_MIN_COV
+            )
+            if coords_confirmed:
+                break
         # The span is NOT clamped at the neighbour boundary here, although the
         # trigger and QC do it. Here it is what the splice **excises**, and
         # shortening the span without shortening the candidate inserts more than it
@@ -458,7 +473,6 @@ def repair_cds_local_consensus(
             start0 = max(0, new_s0)
             end0   = min(len(pristine_seq), new_e0)
             strand = new_strand
-        cmds = [tblastn_cmd]
 
         # ── [1] extract assembly region ───────────────────────────────────────
         target_fa = gene_dir / "region.fa"
@@ -468,6 +482,19 @@ def repair_cds_local_consensus(
         bam_path     = gene_dir / "mapped.filtered.bam"
         ref_name     = f"region_{gene}"
         region_label = f"{record.id}:{reg_start0}-{reg_end0}"
+
+        # Short reads of a gene whose place is known are chosen by where they map, not
+        # by the protein: see _mapped_reads.
+        by_mapping = technology == "illumina" and coords_confirmed and racon_src is None
+        n_fills: list[tuple[int, int, str]] = []
+        if by_mapping:
+            fill_cmds, n_fills = _fill_n_runs(target_fa, reads_paths, preset, threads,
+                                              min_mq, min_depth, maj_freq)
+            cmds = cmds + fill_cmds
+
+        def in_region(pos: int) -> int:
+            """A position of the region as extracted, in region.fa after the fills."""
+            return pos + sum(len(f) - (e - s) for s, e, f in n_fills if e <= pos)
 
         # ── [2] map reads to assembly region ─────────────────────────────────
         cmds_map = [] if racon_src is not None else _map_region(
@@ -502,8 +529,9 @@ def repair_cds_local_consensus(
                                               strand, tblastn_tsv, genetic_code)
         if shift is not None:
             new_s0, new_e0, stop_i, start_i, w0, w1 = shift
-            counts, strands = _reads_over_window(bam_path, ref_name, w0 - reg_start0,
-                                                 w1 - reg_start0, min_mq)
+            counts, strands = _reads_over_window(bam_path, ref_name,
+                                                 in_region(w0 - reg_start0),
+                                                 in_region(w1 - reg_start0), min_mq)
             depth = sum(counts.values())
             asm_w = str(pristine_seq[w0:w1]).upper()
             n_asm = counts.get(asm_w, 0)
@@ -549,67 +577,81 @@ def repair_cds_local_consensus(
                                      "candidate_id": cand_id})
                 return
 
-        # ── [4] tblastn protein vs reads ─────────────────────────────────────
-        hits_tsv = gene_dir / "hits_vs_reads.tsv"
-        tblastn_reads_cmd = _run_tblastn_vs_reads(
-            prot_fa, reads_fa, genetic_code, hits_tsv, _READS_TBLASTN_EVALUE,
-            max(n_reads_fetched, 1),
-        )
-        cmds.append(tblastn_reads_cmd)
-
-        # ── [5] pident filter + extract aligned regions from reads ────────────
         anchor_pident = _anchor_pident(tblastn_tsv) if coords_confirmed else None
-        read_floor = (min_read_pident if anchor_pident is None
-                      else min(min_read_pident, anchor_pident - READ_PIDENT_BELOW_ANCHOR_PP))
-        pident_cutoff, min_hsp_len, pident_info = _find_pident_cutoff(
-            hits_tsv, read_floor, valley_ratio
-        )
-        pident_info = {**pident_info, "read_pident_floor": round(read_floor, 1),
-                       "anchor_pident": anchor_pident}
-        hit_regions = _extract_hit_regions(
-            reads_fa, hits_tsv, len(prot_seq), pident_cutoff, min_hsp_len
-        )
-        n_hits = len(hit_regions)
-
-        if n_hits == 0:
-            # A gene that reached here with a clean frame has no read evidence to
-            # repair from: likely absent or too divergent. A gene flagged for
-            # internal stops already had confirmed assembly coordinates before
-            # this check, so for it the absence of hits is only a skip.
-            no_hit_action = (
-                "REJECTED_NO_READ_EVIDENCE" if no_internal_stop
-                else "SKIPPED_NO_TBLASTN_HIT_IN_READS"
+        cds_window = None
+        if by_mapping:
+            filtered_seqs = _mapped_reads(bam_path, ref_name, strand)
+            n_hits = n_filtered = None  # neither filter ran
+            pident_info = {"read_selection": "mapping",
+                           "n_runs_filled": [{"region_pos": s, "run_nt": e - s,
+                                              "filled_nt": len(f)} for s, e, f in n_fills]}
+            region_len = in_region(reg_end0 - reg_start0)
+            lo, hi = in_region(cds_in_start), in_region(cds_in_end)
+            if strand == -1:
+                lo, hi = region_len - hi, region_len - lo
+            cds_window = (max(0, lo - 3 * READ_MARGIN_CODONS),
+                          min(region_len, hi + 3 * READ_MARGIN_CODONS))
+        else:
+            # ── [4] tblastn protein vs reads ─────────────────────────────────────
+            hits_tsv = gene_dir / "hits_vs_reads.tsv"
+            tblastn_reads_cmd = _run_tblastn_vs_reads(
+                prot_fa, reads_fa, genetic_code, hits_tsv, _READS_TBLASTN_EVALUE,
+                max(n_reads_fetched, 1),
             )
-            entry = _make_entry(gene, prob_type, no_hit_action, versions, cmds,
-                                stops_bef, stops_bef,
-                                evidence_extra={
-                                    "region": region_label,
-                                    "reads_fetched_from_bam": n_reads_fetched,
-                                    "reads_with_tblastn_hit": 0,
-                                    **pident_info,
-                                })
-            _append_audit(audit_log, entry)
-            audit_entries.append(entry)
-            return
+            cmds.append(tblastn_reads_cmd)
 
-        # ── [6] filter by internal stops (3 frames) ───────────────────────────
-        filtered_seqs = _filter_reads_by_stops(hit_regions, genetic_code, max_stops_in_read)
-        n_filtered = len(filtered_seqs)
+            # ── [5] pident filter + extract aligned regions from reads ────────────
+            read_floor = (min_read_pident if anchor_pident is None
+                          else min(min_read_pident, anchor_pident - READ_PIDENT_BELOW_ANCHOR_PP))
+            pident_cutoff, min_hsp_len, pident_info = _find_pident_cutoff(
+                hits_tsv, read_floor, valley_ratio
+            )
+            pident_info = {**pident_info, "read_pident_floor": round(read_floor, 1),
+                           "anchor_pident": anchor_pident}
+            hit_regions = _extract_hit_regions(
+                reads_fa, hits_tsv, len(prot_seq), pident_cutoff, min_hsp_len
+            )
+            n_hits = len(hit_regions)
 
-        if n_filtered == 0:
-            entry = _make_entry(gene, prob_type, "SKIPPED_NO_READS_PASS_FILTER", versions, cmds,
-                                stops_bef, stops_bef,
-                                evidence_extra={
-                                    "region": region_label,
-                                    "reads_fetched_from_bam": n_reads_fetched,
-                                    "reads_with_tblastn_hit": n_hits,
-                                    "reads_passing_stop_filter": 0,
-                                    "max_stops_in_read": max_stops_in_read,
-                                    **pident_info,
-                                })
-            _append_audit(audit_log, entry)
-            audit_entries.append(entry)
-            return
+            if n_hits == 0:
+                # A gene that reached here with a clean frame has no read evidence to
+                # repair from: likely absent or too divergent. A gene flagged for
+                # internal stops already had confirmed assembly coordinates before
+                # this check, so for it the absence of hits is only a skip.
+                no_hit_action = (
+                    "REJECTED_NO_READ_EVIDENCE" if no_internal_stop
+                    else "SKIPPED_NO_TBLASTN_HIT_IN_READS"
+                )
+                entry = _make_entry(gene, prob_type, no_hit_action, versions, cmds,
+                                    stops_bef, stops_bef,
+                                    evidence_extra={
+                                        "region": region_label,
+                                        "reads_fetched_from_bam": n_reads_fetched,
+                                        "reads_with_tblastn_hit": 0,
+                                        **pident_info,
+                                    })
+                _append_audit(audit_log, entry)
+                audit_entries.append(entry)
+                return
+
+            # ── [6] filter by internal stops (3 frames) ───────────────────────────
+            filtered_seqs = _filter_reads_by_stops(hit_regions, genetic_code, max_stops_in_read)
+            n_filtered = len(filtered_seqs)
+
+            if n_filtered == 0:
+                entry = _make_entry(gene, prob_type, "SKIPPED_NO_READS_PASS_FILTER", versions, cmds,
+                                    stops_bef, stops_bef,
+                                    evidence_extra={
+                                        "region": region_label,
+                                        "reads_fetched_from_bam": n_reads_fetched,
+                                        "reads_with_tblastn_hit": n_hits,
+                                        "reads_passing_stop_filter": 0,
+                                        "max_stops_in_read": max_stops_in_read,
+                                        **pident_info,
+                                    })
+                _append_audit(audit_log, entry)
+                audit_entries.append(entry)
+                return
 
         # ── [7] MAFFT + majority consensus ────────────────────────────────────
         # The anchor goes in the gene's coding orientation, the one
@@ -628,7 +670,7 @@ def repair_cds_local_consensus(
         anchor_fa = _coding_anchor(target_fa, gene_dir, gene, strand)
         consensus_nt, mafft_cmd, n_mafft, split_sites, unsupported = _mafft_consensus(
             filtered_seqs, anchor_fa, gene_dir, threads,
-            gap_col_thr, maj_freq, min_depth, mafft_max_reads,
+            gap_col_thr, maj_freq, min_depth, mafft_max_reads, cds_window,
         )
         cmds.append(mafft_cmd)
 
@@ -2484,6 +2526,105 @@ def _extract_hit_regions(
     return regions
 
 
+def _mapped_reads(bam_path: Path, ref_name: str, strand: int) -> list[str]:
+    """The aligned part of every read mapped to the region, in coding orientation.
+
+    The read selection for Illumina. A 101-150 nt read covers 33-50 aa, so its identity
+    to the reference protein tells how conserved that stretch is, not where the read
+    comes from: against a reference of another genus, tblastn and the identity floor
+    left a median 29-39 % of the gene under min_depth in the consensus refused for its
+    boundaries, where the mapping covered all of it (two stingless bees, PE101 and
+    PE150, 2026-12-22). NUMT reads that map here are left to the majority vote.
+
+    Without the soft-clipped ends: in untrimmed libraries they are adapter (35-39 % of
+    the reads of two fish libraries), and they filled the consensus with N.
+    """
+    with pysam.AlignmentFile(str(bam_path), "rb") as bam:
+        seqs = [read.query_alignment_sequence.upper() for read in bam.fetch(ref_name)
+                if read.query_sequence]
+    return seqs if strand == 1 else [str(Seq(s).reverse_complement()) for s in seqs]
+
+
+def _walk(left: str, right: str, nexts: dict[str, Counter], min_depth: int,
+          maj_freq: float) -> str | None:
+    """The bases the reads put between two words of FILL_KMER nt, or None.
+
+    One base at a time, by min_depth and maj_freq among the reads that hold the last
+    FILL_KMER bases. Stops without an answer where the reads do not agree, run out or
+    come back to a word already seen (a repeat)."""
+    seq, seen = left, {left}
+    while not seq.endswith(right):
+        counts = nexts.get(seq[-FILL_KMER:])
+        if not counts:
+            return None
+        base, n = counts.most_common(1)[0]
+        if n < min_depth or n / sum(counts.values()) < maj_freq:
+            return None
+        seq += base
+        if seq[-FILL_KMER:] in seen:
+            return None
+        seen.add(seq[-FILL_KMER:])
+    return seq[FILL_KMER:-FILL_KMER] if len(seq) >= 2 * FILL_KMER else None
+
+
+def _fill_n_runs(region_fa: Path, reads_paths: list[str], preset: str, threads: int,
+                 min_mq: int, min_depth: int, maj_freq: float
+                 ) -> tuple[list[str], list[tuple[int, int, str]]]:
+    """Cross the runs of N of region_fa with short reads, rewriting it where they do.
+
+    A read that enters the run is soft-clipped there, one wholly inside it does not map,
+    and runs over about 75 nt were left without support (2 of 62 restored over that
+    size with 150 nt reads, against 56 of 62 with HiFi; benchmark, 2026-12-22). The
+    words of the reads that map to the region, and of their mates, are walked from one
+    edge to the other, whatever the length of the run, from either side.
+
+    The filled region is only the frame the reads are mapped to again: the candidate is
+    still the vote of the reads. Returns the commands and the runs filled, (start, end,
+    bases), in positions of the region as it came.
+    """
+    header, seq = region_fa.read_text().split("\n")[:2]
+    runs = [m.span() for m in re.finditer("N{%d,}" % FILL_MIN_RUN, seq)]
+    if not runs:
+        return [], []
+    sam = region_fa.with_name("n_fill.bam")
+    cmd = run_pipeline([tool("minimap2"), "-t", threads, *preset.split(), region_fa,
+                        *reads_paths],
+                       [tool("samtools"), "view", "-b", "-F", 2304, "-G", 12, "-o", sam])
+    pairs: dict[str, list] = {}
+    with pysam.AlignmentFile(str(sam), "rb") as bam:
+        for read in bam:
+            if read.query_sequence:
+                pairs.setdefault(read.query_name, []).append(read)
+    sam.unlink()
+    nexts: dict[str, Counter] = {}
+    for mates in pairs.values():
+        if not any(not m.is_unmapped and m.mapping_quality >= min_mq for m in mates):
+            continue
+        for m in mates:
+            fwd = m.query_sequence.upper()
+            for s in (fwd, str(Seq(fwd).reverse_complement())):
+                for i in range(len(s) - FILL_KMER):
+                    nexts.setdefault(s[i:i + FILL_KMER], Counter())[s[i + FILL_KMER]] += 1
+
+    fills = []
+    for s, e in runs:
+        left, right = seq[max(0, s - FILL_KMER):s], seq[e:e + FILL_KMER]
+        if min(len(left), len(right)) < FILL_KMER or "N" in left + right:
+            continue
+        bases = _walk(left, right, nexts, min_depth, maj_freq)
+        if bases is None:
+            back = _walk(str(Seq(right).reverse_complement()),
+                         str(Seq(left).reverse_complement()), nexts, min_depth, maj_freq)
+            bases = None if back is None else str(Seq(back).reverse_complement())
+        if bases is not None:
+            fills.append((s, e, bases))
+    for s, e, bases in reversed(fills):
+        seq = seq[:s] + bases + seq[e:]
+    if fills:
+        region_fa.write_text(f"{header}\n{seq}\n")
+    return [cmd], fills
+
+
 def _filter_reads_by_stops(
     regions: dict[str, tuple[str, str]], genetic_code: int, max_internal_stops: int
 ) -> list[str]:
@@ -2535,6 +2676,7 @@ def _mafft_consensus(
     maj_freq: float,
     min_depth: int,
     max_reads: int,
+    window: tuple[int, int] | None = None,
 ) -> tuple[str, str, int, list[dict], list[int]]:
     """Align read regions onto the assembly region and call a column consensus.
 
@@ -2553,6 +2695,10 @@ def _mafft_consensus(
     the consensus gets an N and the position is reported: dropping the column would
     write a deletion no read shows. At the two ends such columns are trimmed, and
     an insertion that few reads cover is not written.
+
+    window, in 0-based positions of the anchor, limits the columns called. Whole short
+    reads are cut here and not before the alignment: a read reduced to the few bases it
+    has inside the gene is misplaced, and the gene's ends came out with N.
 
     Returns (consensus, mafft command, reads used, heteroplasmic sites,
     unsupported positions): a site is an N column whose two commonest bases pass
@@ -2584,7 +2730,11 @@ def _mafft_consensus(
     split_sites: list[dict] = []
     unsupported: list[int] = []
     pending = 0  # anchor bases without support since the last supported column
-    for col in range(len(anchor)):
+    cols = range(len(anchor))
+    if window is not None:
+        bases = [i for i, c in enumerate(anchor) if c != '-']
+        cols = range(bases[window[0]], bases[window[1] - 1] + 1)
+    for col in cols:
         covering = [s[col] for s, (lo, hi) in zip(reads_aln, spans) if lo <= col <= hi]
         non_gap = [b for b in covering if b != '-']
         deleted = (len(covering) >= min_depth
