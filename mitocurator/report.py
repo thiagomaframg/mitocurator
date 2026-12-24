@@ -20,6 +20,7 @@ from __future__ import annotations
 import csv
 import html
 import json
+import re
 import warnings
 from pathlib import Path
 
@@ -37,6 +38,13 @@ _CAND = ("APPLIED", "SUGGEST")
 _PLACEHOLDER = "__APPLY_GENES__"
 _IDS_PLACEHOLDER = "__APPROVED_CANDIDATES__"
 _LINE = 60
+
+
+def report_filename(config: dict) -> str:
+    """report_<project.organism>.html, or report.html when no organism is set."""
+    organism = str(safe_get(config, ["project", "organism"], "") or "")
+    slug = re.sub(r"[^\w.-]+", "_", organism).strip("_.")
+    return f"report_{slug}.html" if slug else "report.html"
 
 
 def _gene(f) -> str:
@@ -439,22 +447,23 @@ def write_report(config: dict, config_path: Path, root: Path,
     export = ""
     if suggest and any(a["action"] == "SUGGEST" for a in entries):
         tpl = json.dumps(_apply_config_text(config_path, root)).replace("</", "<\\/")
-        name = json.dumps(Path(config_path).stem + "_apply.yaml")
+        name = Path(config_path).stem + "_apply.yaml"
         export = f"""<h2>Apply config</h2>
 <p>Tick the SUGGEST candidates to apply in the table above. Unticked candidates are
 still rebuilt by the apply run and logged as <code>NOT_SELECTED</code> or
 <code>NOT_APPROVED</code>, and so is any candidate that no longer matches the one shown
 here. The config is this run's own, with <code>local_consensus.mode: apply</code> and a new
-<code>output.outdir</code>.</p>
-<p><button id="dl" type="button">Download apply config</button> <span id="msg" class="sub"></span></p>
+<code>output.outdir</code>. Copy it, save it as <code>{E(name)}</code> and pass that file to
+<code>mitocurator run --config</code>.</p>
+<p><button id="copy" type="button">Copy apply config</button> <span id="msg" class="sub"></span></p>
 <pre id="cfg" class="cfg"></pre>
 <script>
-const TPL = {tpl}, NAME = {name};
+const TPL = {tpl};
 const PH = {json.dumps(_PLACEHOLDER)}, PH_IDS = {json.dumps(_IDS_PLACEHOLDER)};
 function render() {{
   const p = [...document.querySelectorAll('.pick:checked')];
   const g = [...new Set(p.map(x => x.dataset.gene))];
-  const btn = document.getElementById('dl'), msg = document.getElementById('msg');
+  const btn = document.getElementById('copy'), msg = document.getElementById('msg');
   btn.disabled = p.length === 0;
   msg.textContent = p.length ? p.length + ' candidate(s): ' + g.join(', ')
     : 'Tick at least one candidate.';
@@ -462,10 +471,15 @@ function render() {{
     .replace(PH_IDS, '[' + p.map(x => x.value).join(', ') + ']');
 }}
 document.querySelectorAll('.pick').forEach(x => x.addEventListener('change', render));
-document.getElementById('dl').addEventListener('click', () => {{
-  const blob = new Blob([document.getElementById('cfg').textContent], {{type: 'text/yaml'}});
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob); a.download = NAME; a.click(); URL.revokeObjectURL(a.href);
+document.getElementById('copy').addEventListener('click', async () => {{
+  const cfg = document.getElementById('cfg'), msg = document.getElementById('msg');
+  let ok = true;
+  try {{ await navigator.clipboard.writeText(cfg.textContent); }}
+  catch (e) {{  // no clipboard access (plain http, embedded viewer): copy the selection
+    getSelection().selectAllChildren(cfg);
+    ok = document.execCommand('copy');
+  }}
+  msg.textContent = ok ? 'Copied.' : 'The browser blocked the copy. The config is selected: press Ctrl+C or ⌘C.';
 }});
 render();
 </script>"""
@@ -573,6 +587,6 @@ can make a gene measured against it come out short.</p>
 <li>Candidates per gene: <code>{E(str(lc_dir))}/&lt;GENE&gt;/&lt;GENE&gt;_candidate.fa</code></li>
 <li>Audit log: <code>{E(str(lc_dir / 'audit_log.jsonl'))}</code></li></ul>
 </main></body></html>"""
-    out = root / "report.html"
+    out = root / report_filename(config)
     out.write_text(page, encoding="utf-8")
     return out

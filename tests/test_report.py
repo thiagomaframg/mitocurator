@@ -11,6 +11,7 @@ the user and could get wrong without looking wrong:
   and the placeholder that the page replaces with the genes ticked.
 - which audit entries are "this run". audit_log.jsonl is append-only across
   runs, so an entry from an earlier run must not reappear in the report.
+- the file name, taken from project.organism.
 """
 import json
 import sys
@@ -97,6 +98,15 @@ check("only the last entry of the current run's genes",
 # Ambiguous codon in the reference CDS: J (I/L) is not in BLOSUM62.
 html = report._alignment_html("MKJLV", "MKILV", "annotation")
 check("reference with J aligns instead of raising", "aln" in html, html[:80])
+
+# File name: from project.organism, safe as a path; report.html without one.
+for organism, want in (("Genus species", "report_Genus_species.html"),
+                       ("Genus cf. species/A 1", "report_Genus_cf._species_A_1.html"),
+                       (None, "report.html")):
+    got = report.report_filename({"project": {"organism": organism}})
+    check(f"file name for {organism!r}", got == want, got)
+got = report.report_filename({})
+check("file name without a project block", got == "report.html", got)
 
 print(f"\n{'TEST OK' if not failures else 'TEST FAILED'}")
 sys.exit(len(failures) > 0)

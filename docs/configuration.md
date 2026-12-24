@@ -451,8 +451,8 @@ A gene left out of `apply_genes` is logged as `NOT_SELECTED`. In both cases the
 candidate is still built, measured and written to the audit log, with its FASTA on
 disk.
 
-You do not have to write the lists by hand: the `report.html` of a `suggest` run
-has a checkbox per SUGGEST candidate and writes this config for you.
+You do not have to write the lists by hand: the `report_<organism>.html` of a `suggest` run
+has a checkbox per SUGGEST candidate and writes this config for you to copy.
 
 `apply_without_review: true` waives `approved_candidates`, for benchmarks and
 other runs where nothing is reviewed. Each applied entry then records
@@ -647,8 +647,10 @@ report:
   enabled: true               # default
 ```
 
-`report.html` at the top of `output.outdir`, written at the end of `run` — the
-page a `suggest` run is reviewed in. See [outputs.md](outputs.md#reporthtml).
+`report_<organism>.html` at the top of `output.outdir`, written at the end of `run` — the
+page a `suggest` run is reviewed in. The name comes from `project.organism`, with
+spaces as underscores (`report_Genus_species.html`); without an organism it is
+`report.html`. See [outputs.md](outputs.md#report_organismhtml).
 `mitocurator report --config <config>` writes it again for a run directory that
 already exists, without re-running anything.
 

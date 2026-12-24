@@ -383,7 +383,7 @@ def build_parser():
                        help="Used only for CDS whose record has no /transl_table")
     p_ref.set_defaults(func=cmd_fetch_reference)
 
-    p_rep = sub.add_parser("report", help="Write report.html for an existing run directory")
+    p_rep = sub.add_parser("report", help="Write the HTML report for an existing run directory")
     p_rep.add_argument("--config", required=True)
     p_rep.set_defaults(func=cmd_report)
 

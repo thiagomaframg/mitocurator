@@ -120,7 +120,7 @@ more than half of the reads at every changed site carry it. See
 
 `apply` writes only what you reviewed: `local_consensus.apply_genes` (a list of genes, or
 `all`) and `local_consensus.approved_candidates`, the ids of the candidates you accepted.
-The `report.html` of a `suggest` run writes both into an apply config. Anything else is
+The `report_<organism>.html` of a `suggest` run writes both into an apply config. Anything else is
 still built and logged, as `NOT_SELECTED` or `NOT_APPROVED`.
 
 The intended loop is **suggest → review the audit log → apply**:
@@ -130,12 +130,12 @@ The intended loop is **suggest → review the audit log → apply**:
 python -m mitocurator.cli run --config config.yaml      # local_consensus.mode: suggest
 
 # review:
-#   report.html                                the candidates and their evidence on one page
+#   report_<organism>.html                     the candidates and their evidence on one page
 #   05_local_consensus/audit_log.jsonl         one decision per gene, with evidence
 #   05_local_consensus/summary.tsv             tabular overview
 #   05_local_consensus/<GENE>/*_candidate.fa   the proposed sequences
 
-# 2. apply what you accepted, with the config downloaded from report.html
+# 2. apply what you accepted, with the config copied from report_<organism>.html
 python -m mitocurator.cli run --config config_apply.yaml
 ```
 
@@ -259,7 +259,7 @@ python -m mitocurator.cli run --config config.yaml
 | `polish` | Global polish of a raw assembly FASTA with HiFi and/or Illumina reads. |
 | `final-molecule` | Final GenBank/FASTA plus A+T-rich region annotation. |
 | `fetch-reference` | Downloads the closest species' complete mitogenome from NCBI (`--taxon`, `--out`). Takes no `--config`. |
-| `report` | Writes `report.html` for an existing run directory. |
+| `report` | Writes `report_<organism>.html` for an existing run directory. |
 
 Every command except `fetch-reference` takes `--config config.yaml`.
 
@@ -295,7 +295,7 @@ decide on, and why each one has no safe default.
 ## Output layout
 
 ```
-report.html           review page: candidates, their evidence, and an apply config
+report_<organism>.html  review page: candidates, their evidence, and an apply config
 00_logs/              tool check
 01_polish/            global polish (optional)
 02_rotation/          rotated molecule (circular molecules)

@@ -553,7 +553,7 @@ rejection is right, but the reason to record is the cutoff, not the boundary.
 
 `apply` has to be told what was reviewed: `local_consensus.apply_genes` (a list,
 or `all`) and `local_consensus.approved_candidates`, the `candidate_id` of each
-candidate you accepted. The `report.html` of the `suggest` run writes both.
+candidate you accepted. The `report_<organism>.html` of the `suggest` run writes both.
 
 ```yaml
 local_consensus:

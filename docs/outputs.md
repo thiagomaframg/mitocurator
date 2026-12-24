@@ -5,7 +5,7 @@ is and which column answers which question. For the one file you will spend your
 time in, see [reviewing the audit log](reviewing-the-audit-log.md).
 
 ```
-report.html           the review page — start here
+report_<organism>.html  the review page — start here
 00_logs/              tool_check.tsv
 01_polish/            global polish (only when polish.enabled)
 02_rotation/          refined.rotated_to_<GENE>.gb, rotation_report.tsv,
@@ -48,10 +48,11 @@ written, so rotation, `06_gene_qc` and `07_final_molecule` all run on the
 candidates, the reports should describe the molecule as it is, not as it would
 be. It does mean the final GenBank of a `suggest` run is not a curated molecule.
 
-## report.html
+## report_&lt;organism&gt;.html
 
 One self-contained page, no network needed, opened straight from the run
-directory. Written at the end of `run` (`report.enabled`, default on), or for an
+directory. Named after `project.organism` (`report_Genus_species.html`), or
+`report.html` when the config sets none. Written at the end of `run` (`report.enabled`, default on), or for an
 existing directory with `mitocurator report --config <config>`.
 
 - **Map** of `final_molecule.gb`, the file opened in Artemis, CDS with a candidate
@@ -70,8 +71,8 @@ existing directory with `mitocurator report --config <config>`.
 - **Apply config.** In a `suggest` run each SUGGEST candidate has a checkbox, and
   the page writes this run's config with `local_consensus.mode: apply`,
   `apply_genes` and `approved_candidates` set to what was ticked, and
-  `output.outdir` ending in `_apply_output`. With nothing ticked it writes
-  nothing.
+  `output.outdir` ending in `_apply_output`. **Copy apply config** puts it on the
+  clipboard, to be pasted into a new file; with nothing ticked the button is off.
 - **Evidence per gene**: the read counts at each filter, and the global protein
   alignment (BLOSUM62) of the annotated CDS and of the candidate against the
   reference protein, differences highlighted.
