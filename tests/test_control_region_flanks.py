@@ -5,18 +5,25 @@
   that is not a unique tRNA stays None; no annotation gives [].
 - the flank search takes the largest gap between the two tRNAs, even with another
   tRNA on the way (a duplicated or spurious prediction inside the region).
+- refine_annotation: input.reference_gb may hold several records, and the pair comes
+  from the last one that gives a pair; the curated molecule is still a single record.
 
     python tests/test_control_region_flanks.py
 """
+import contextlib
+import io
 import sys
+import tempfile
 from pathlib import Path
 
+from Bio import SeqIO
 from Bio.Seq import Seq
 from Bio.SeqFeature import CompoundLocation, FeatureLocation, SeqFeature
 from Bio.SeqRecord import SeqRecord
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from mitocurator.refinement import add_at_rich_region, flanks_from_reference
+from mitocurator.refinement import (add_at_rich_region, flanks_from_reference,
+                                    refine_annotation)
 
 N = 5000
 failures = []
@@ -85,6 +92,84 @@ sample = record(trna(600, "tRNA-Pro"), feature("CDS", 1000, 3000, gene="CYTB"),
 added = add_at_rich_region(sample, control_region_flanks=[["tRNA-Pro", "tRNA-Phe"]], circular=False)
 check("linear: no search across the ends",
       added and (added["start"], added["end"]) == (3001, 3500), added and (added["start"], added["end"]))
+
+# refine_annotation, the way the run gets there. The molecule has two gaps of 500 bp or
+# more: Pro-Phe (1571..2740) and Met-Trp (3001..4200).
+tmp = Path(tempfile.mkdtemp(prefix="flanks_"))
+
+
+def named(rec, name):
+    rec.id = rec.name = name
+    rec.annotations["molecule_type"] = "DNA"
+    return rec
+
+
+def region_between(five, three):
+    return record(cds, trna(1500, five), feature("D-loop", 1570, 2800), trna(2800, three))
+
+
+def refine(label, *reference, molecules=1):
+    """(annotated region or None, its inference, what the step printed)"""
+    mol = named(record(cds, pro, trna(2740, "tRNA-Phe"), feature("CDS", 2810, 2930, gene="ND1"),
+                       trna(2930, "tRNA-Met"), trna(4200, "tRNA-Trp"),
+                       feature("CDS", 4270, 4990, gene="ND4")), "MOL.1")
+    work = tmp / label
+    work.mkdir()
+    SeqIO.write([mol] * molecules, work / "mol.gb", "genbank")
+    SeqIO.write(reference, work / "ref.gb", "genbank")
+    config = {"project": {"genetic_code": 2, "topology": "circular"},
+              "input": {"reference_gb": str(work / "ref.gb")},
+              "refinement": {"find_missing_cds_candidates": False,
+                             "find_cds_refinement_candidates": False}}
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        out = refine_annotation(config, work / "mol.gb", work / "out")
+    added = [f for f in SeqIO.read(out, "genbank").features if "inference" in f.qualifiers]
+    if not added:
+        return None, "", printed.getvalue()
+    f = added[0]
+    return ((int(f.location.start) + 1, int(f.location.end)),
+            " ".join(f.qualifiers["inference"]), printed.getvalue())
+
+
+def ref_with(five, three, name):
+    return named(region_between(five, three), name)
+
+
+none_a, none_b = (named(record(cds, pro, phe), n) for n in ("NONE.1", "NONE.2"))
+PRO_PHE, MET_TRP = (1571, 2740), (3001, 4200)
+
+for label, reference, region, source in (
+        ("one record", [ref_with("tRNA-Pro", "tRNA-Phe", "A.1")], PRO_PHE, "A.1"),
+        ("pair in the first of two", [ref_with("tRNA-Pro", "tRNA-Phe", "A.1"), none_a], PRO_PHE, "A.1"),
+        ("pair in the second of two", [none_a, ref_with("tRNA-Pro", "tRNA-Phe", "A.1")], PRO_PHE, "A.1"),
+        ("two pairs, last wins", [ref_with("tRNA-Pro", "tRNA-Phe", "A.1"),
+                                  ref_with("tRNA-Met", "tRNA-Trp", "B.1")], MET_TRP, "B.1"),
+        ("two pairs, the other order", [ref_with("tRNA-Met", "tRNA-Trp", "B.1"),
+                                        ref_with("tRNA-Pro", "tRNA-Phe", "A.1")], PRO_PHE, "A.1")):
+    try:
+        got, inference, printed = refine(label.replace(" ", "_"), *reference)
+    except ValueError as e:
+        check(label, False, e)
+        continue
+    check(f"{label}: region", got == region, got)
+    check(f"{label}: record named in the inference and in the message",
+          f"reference {source})" in inference and f"from reference {source}:" in printed,
+          (inference, printed.strip()))
+
+for label, reference in (("one record without a pair", [none_a]),
+                         ("two records without a pair", [none_a, none_b])):
+    try:
+        got, _, printed = refine(label.replace(" ", "_"), *reference)
+        check(f"{label}: A+T scan only", got is None and "A+T scan only" in printed, (got, printed.strip()))
+    except ValueError as e:
+        check(label, False, e)
+
+try:
+    refine("two_molecules", none_a, molecules=2)
+    check("two curated molecules are refused", False, "accepted")
+except ValueError as e:
+    check("two curated molecules are refused", "mol.gb holds 2 records" in str(e), e)
 
 print(f"\n{'TEST OK' if not failures else 'TEST FAILED'}")
 sys.exit(len(failures) > 0)

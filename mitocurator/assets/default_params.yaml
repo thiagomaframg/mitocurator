@@ -17,6 +17,8 @@
 #   - local_consensus.apply_genes, approved_candidates — what apply may write.
 #     Their absence makes apply refuse to run; a value here would approve genes
 #     or candidates nobody listed.
+#   - local_consensus.approved_two_base_sites — its absence keeps the ambiguity
+#     codes of the input.
 #
 # Every value here is documented, with the measurement behind it, in
 # docs/configuration.md.

@@ -98,7 +98,8 @@ more than half of the reads at every changed site carry it. See
   is cut short and the origin splits the gene, the origin is moved off it before the
   repair. No base changes.
 - **Ambiguous bases.** A CDS with any base outside ACGT goes to the repair; positions
-  where the reads stay split between two bases are listed in the audit log.
+  where the reads split between two bases are listed, over the whole molecule, in the
+  audit log and in the report.
 - **Stop codons.** After the repairs, the 3' end of every CDS is checked against the
   reads for a lost stop base, and a `T`/`TA` stop left out of the annotation is added.
   Both follow the operating mode, as a repair does.

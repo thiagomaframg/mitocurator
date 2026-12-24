@@ -5,7 +5,7 @@ One row per CDS of V: the injected defects plus every untouched gene (false sign
 false repair). Sequence-level criterion: a gene counts as restored when V's gene span
 reappears exactly in the final molecule, at its own locus (circular, either strand).
 An N the run left at
-a site its audit lists as heteroplasmic (evidence.heteroplasmic_sites) is not an error
+a site its audit lists with two bases (evidence.two_base_sites) is not an error
 when V's base there is one of the site's two alleles: the span is compared with that
 base as N, and het_sites_masked counts them. The identity of the annotated CDS is
 reported in its own column, strictly and under the T/TA convention (an
@@ -47,13 +47,16 @@ def find_in_v(seq: str, v: str):
 
 
 def het_masked_span(span: str, s0: int, v: str, entries) -> tuple[str, int]:
-    """V's span with each heteroplasmic site of the applied candidate as N.
+    """V's span with each two-base site the applied candidate leaves as N.
 
     The candidate carries N at those sites, so it is placed in V with N as a
     wildcard, on either strand. A site counts only if V's base is one of its alleles.
     """
     applied = next((e for e in reversed(entries) if e.get("action") == "APPLIED"), None)
-    sites = (applied or {}).get("evidence", {}).get("heteroplasmic_sites") or []
+    ev = (applied or {}).get("evidence", {})
+    # heteroplasmic_sites: the name in earlier logs, which listed only the N columns.
+    sites = [s for s in ev.get("two_base_sites") or ev.get("heteroplasmic_sites") or []
+             if s.get("called", "N") == "N"]
     cand = (applied or {}).get("candidate", {}).get("sequence_nt", "").upper()
     if not sites or not cand:
         return span, 0

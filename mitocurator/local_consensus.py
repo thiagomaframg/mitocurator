@@ -44,6 +44,7 @@ from Bio.Seq import Seq
 from Bio.SeqFeature import (AfterPosition, BeforePosition, CompoundLocation,
                             FeatureLocation, SeqFeature)
 
+from . import two_base_sites
 from .io import feature_name
 from .refinement import _normalize_token
 from .utils import (ANCHOR_MIN_COV, ANCHOR_TBLASTN_EVALUE, _best_tblastn_coords,
@@ -177,15 +178,6 @@ END_ALIGN_NT = 40
 END_ALIGN_MAX_EDITS = 8
 END_ALIGN_MIN_MARGIN = 3
 
-# A consensus column left as N because the reads split between two bases, each
-# well supported, is a second haplotype, not noise: V. berus (HiFi and ONT) has
-# ~40% of whole-circle mt reads with ATP8 144 A and ND1 561 C, linked read by
-# read, no non-mt flank in any of them. The N stays (no allele is chosen); the
-# audit lists the site as heteroplasmic, with the base counts.
-HETEROPLASMY_MIN_MINOR_FRAC = 0.20
-HETEROPLASMY_MIN_TOP2_FRAC  = 0.90
-HETEROPLASMY_MIN_MINOR_READS = 3
-
 # The 3' end of each CDS, checked against the reads (_terminal_stop_check). A base
 # lost from the stop codon leaves the gene with no internal stop and an incomplete
 # stop that looks like the real thing — T or TA completed by polyadenylation — so
@@ -310,6 +302,7 @@ def repair_cds_local_consensus(
     # waived, only the candidates approved in a suggest run. A candidate built
     # outside them is logged (NOT_SELECTED, NOT_APPROVED) and not written.
     selected_genes, approved = apply_approval(config, mode)
+    approved_sites = {str(x) for x in safe_get(lc, ["approved_two_base_sites"], None) or []}
 
     reads_cfg   = safe_get(config, ["reads"], {})
     technology  = safe_get(reads_cfg, ["technology"], "hifi")
@@ -348,6 +341,25 @@ def repair_cds_local_consensus(
     # comparison has to be against what the curator has today, not against the
     # result of a neighbouring repair in this same run.
     annotated_proteins = _proteins_from_record(record, genetic_code)
+
+    # Where the reads split between two bases, on the molecule as it arrived. The
+    # terminal stop check uses the same mapping while the molecule stays as it is.
+    sites: list[dict] = []
+    molecule_cmds: list[str] = []
+    if reads_paths:
+        cut = _cut_outside_cds(record) if circular else 0
+        bam, molecule_cmds = _map_molecule(str(record.seq).upper(), cut, reads_paths, preset,
+                                           min_mq, step_dir, threads, versions)
+        sites, scanned, used = two_base_sites.scan(bam, record, cut, circular, min_depth,
+                                                   genetic_code)
+        entry = _make_entry("(molecule)", "TWO_BASE_SITES", "DIAGNOSE_ONLY", versions,
+                            molecule_cmds, 0, 0,
+                            evidence_extra={"type": "reads_pileup_whole_molecule",
+                                            "positions_scanned": scanned,
+                                            "reads_fraction_used": round(used, 4),
+                                            "sites": sites})
+        _append_audit(audit_log, entry)
+        audit_entries.append(entry)
 
     # The racon consensus of the whole molecule, computed once on the molecule as it
     # arrived. A circular molecule is cut outside every CDS first (as the terminal stop
@@ -869,7 +881,7 @@ def repair_cds_local_consensus(
         # The candidate is the consensus trimmed at each end (plus a stop taken
         # from the molecule), so its first bases place the sites in it.
         cand_off = consensus_nt.find(best_seq[:30])
-        heteroplasmic_sites = [
+        consensus_sites = [
             {"candidate_pos": (site["consensus_pos"] - cand_off + 1
                                if cand_off >= 0 else None), **site}
             for site in split_sites
@@ -1027,13 +1039,25 @@ def repair_cds_local_consensus(
             gene, strand, str(pristine_seq[start0 - lift_s:end0 - lift_e]), best_seq)
         if action is None:
             action = _decide(mode, gene, cand_id, selected_genes, approved)
+        # The sites with two bases under the splice. suggest shows the candidate as the
+        # reads' majority gives it; apply writes *to_write*, which keeps the ambiguity
+        # codes of the input that were not approved.
+        molecule_sites, to_write = [], best_seq
+        if coords_confirmed and end0 > start0:
+            def plus_strand(s):
+                return s if strand == 1 else str(Seq(s).reverse_complement())
+            molecule_sites, plus = two_base_sites.in_candidate(
+                sites, str(pristine_seq[start0 - lift_s:end0 - lift_e]).upper(),
+                start0 - lift_s, plus_strand(best_seq).upper(), approved_sites)
+            if any(s["written_base"] != s["candidate_base"] for s in molecule_sites):
+                to_write = plus_strand(plus)
         # What the splice would do to the other CDS and RNAs, tried on a copy. apply
         # refuses it; suggest only reports it, since the candidate of the other gene
         # may resolve it.
         regression = {}
         if action in ("APPLIED", "SUGGEST", "DIAGNOSE_ONLY"):
             regression = _neighbour_regression(record, gene, start0, end0, strand,
-                                               best_seq, genetic_code)
+                                               to_write, genetic_code)
             if regression and action == "APPLIED":
                 action = "REJECTED_BREAKS_NEIGHBOUR"
 
@@ -1077,6 +1101,9 @@ def repair_cds_local_consensus(
                                   "REJECTED_WORSE_THAN_ANNOTATION",
                                   "REJECTED_INVALID_ENDS", "REJECTED_CROSSES_ORIGIN",
                                   "REJECTED_READS_DISAGREE")
+        if action == "APPLIED" and to_write != best_seq:
+            best_seq = to_write
+            val = _validate_candidate(best_seq, genetic_code, ref_proteins[gene])
         cand_fa = None
         if mode != "diagnose" and _will_write:
             cand_fa = gene_dir / f"{gene}_candidate.fa"
@@ -1105,7 +1132,8 @@ def repair_cds_local_consensus(
                 "consensus_n_fraction": n_frac,
                 "unsupported_nt": unsupported_nt,
                 "min_identity_floor": round(identity_floor, 1),
-                "heteroplasmic_sites": heteroplasmic_sites,
+                "two_base_sites": consensus_sites,
+                "molecule_two_base_sites": molecule_sites,
                 "problem_reason": prob_reason,
                 "assembly_coords_confirmed": coords_confirmed,
                 "anchor_method": anchor_method,
@@ -1213,13 +1241,14 @@ def repair_cds_local_consensus(
             "length_nt": (e.get("candidate") or {}).get("length_nt"),
             "candidate_id": (e.get("candidate") or {}).get("candidate_id"),
         }
-        for e in {e["gene"]: e for e in audit_entries}.values()
+        for e in {e["gene"]: e for e in audit_entries if e["gene"] != "(molecule)"}.values()
     ]
 
     if reads_paths:
         t_entries, t_rows = _terminal_stop_check(
             record, reads_paths, preset, min_mq, min_depth, maj_freq, genetic_code,
-            step_dir, threads, mode, selected_genes, versions, circular, approved)
+            step_dir, threads, mode, selected_genes, versions, circular, approved,
+            molecule_cmds)
         for e in t_entries:
             _append_audit(audit_log, e)
         audit_entries.extend(t_entries)
@@ -1935,10 +1964,23 @@ def _move_cds_start(record, gene: str, s0: int, e0: int, new_s0: int, new_e0: in
             f.location = FeatureLocation(new_s0, new_e0, strand=f.location.strand)
 
 
+def _map_molecule(full: str, cut: int, reads_paths, preset, min_mq, step_dir, threads,
+                  versions) -> tuple[Path, list[str]]:
+    """The reads on the whole molecule cut at *cut*: (BAM, commands run). The BAM is
+    reused while the molecule and the reads are the same (see _map_region)."""
+    out_dir = step_dir / "terminal_stop"
+    out_dir.mkdir(exist_ok=True)
+    fa, bam = out_dir / "molecule.fa", out_dir / "mapped.filtered.bam"
+    fa.write_text(f">molecule\n{full[cut:] + full[:cut]}\n")
+    return bam, _map_region(reads_paths, preset, fa, bam, threads, min_mq, versions)
+
+
 def _terminal_stop_check(record, reads_paths, preset, min_mq, min_depth, maj_freq,
                          genetic_code, step_dir, threads, mode, selected_genes,
                          versions, circular,
-                         approved: set[str] | None = None) -> tuple[list[dict], list[dict]]:
+                         approved: set[str] | None = None,
+                         earlier_cmds: list[str] | None = None,
+                         ) -> tuple[list[dict], list[dict]]:
     """Check the 3' end of every CDS against the reads; see TERMINAL_WINDOW_IN_NT.
 
     Runs on the molecule as the repairs left it. Logs an entry only where the reads'
@@ -1955,16 +1997,14 @@ def _terminal_stop_check(record, reads_paths, preset, min_mq, min_depth, maj_fre
     puts a minus-strand COX1's stop at position 0 (B. terrestris), where the window
     would run off a linear copy and reads across the origin would not map.
     """
-    out_dir = step_dir / "terminal_stop"
-    out_dir.mkdir(exist_ok=True)
-    fa, bam = out_dir / "molecule.fa", out_dir / "mapped.filtered.bam"
     contig = "molecule"
     full = str(record.seq).upper()
     n = len(full)
     cut = _cut_outside_cds(record) if circular else 0
     seq = full[cut:] + full[:cut]  # coordinate x here is (x + cut) % n in the record
-    fa.write_text(f">{contig}\n{seq}\n")
-    cmds = _map_and_filter(reads_paths, preset, fa, bam, threads, min_mq)
+    bam, cmds = _map_molecule(full, cut, reads_paths, preset, min_mq, step_dir, threads,
+                              versions)
+    cmds = cmds or earlier_cmds or []  # none run: the mapping of the two-base scan
 
     cds = [f for f in record.features if f.type == "CDS" and len(f.location.parts) == 1]
     fixes, skipped = [], []
@@ -2700,10 +2740,11 @@ def _mafft_consensus(
     reads are cut here and not before the alignment: a read reduced to the few bases it
     has inside the gene is misplaced, and the gene's ends came out with N.
 
-    Returns (consensus, mafft command, reads used, heteroplasmic sites,
-    unsupported positions): a site is an N column whose two commonest bases pass
-    the HETEROPLASMY_* limits, given by its 0-based position in the consensus and
-    the base counts; unsupported positions are 0-based in the consensus too.
+    Returns (consensus, mafft command, reads used, two-base sites, unsupported
+    positions): a site is a column whose two commonest bases pass
+    two_base_sites.is_two_base, called or left as N, given by its 0-based position in
+    the consensus, what the consensus has there and the base counts; unsupported
+    positions are 0-based in the consensus too.
     """
     if max_reads > 0 and len(seqs) > max_reads:
         # Fixed seed: the audit log claims reproducibility.
@@ -2751,17 +2792,12 @@ def _mafft_consensus(
             continue
         counts = Counter(non_gap).most_common()
         top_base, top_count = counts[0]
-        if top_count / len(non_gap) >= maj_freq:
-            consensus.append(top_base)
-            continue
-        if len(counts) > 1:
-            minor = counts[1][1]
-            if (minor / len(non_gap) >= HETEROPLASMY_MIN_MINOR_FRAC
-                    and minor >= HETEROPLASMY_MIN_MINOR_READS
-                    and (top_count + minor) / len(non_gap) >= HETEROPLASMY_MIN_TOP2_FRAC):
-                split_sites.append({"consensus_pos": len(consensus),
-                                    "base_counts": dict(counts)})
-        consensus.append('N')
+        called = top_base if top_count / len(non_gap) >= maj_freq else 'N'
+        if len(counts) > 1 and two_base_sites.is_two_base(top_count, counts[1][1],
+                                                          len(non_gap)):
+            split_sites.append({"consensus_pos": len(consensus), "called": called,
+                                "base_counts": dict(counts)})
+        consensus.append(called)
 
     return ''.join(consensus), cmd, len(seqs), split_sites, unsupported
 

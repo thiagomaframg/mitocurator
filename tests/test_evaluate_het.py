@@ -50,5 +50,12 @@ for strand in (1, -1):
     check(f"strand {tag}: V base not an allele", het_masked_span(span, s0, v, entry(alt))[1], 0)
     check(f"strand {tag}: not applied", het_masked_span(span, s0, v, entry({"G": 18, "A": 12}, "SUGGEST"))[1], 0)
 
+# Logs with two_base_sites also list the sites the consensus called: only N is masked.
+for called, want in (("N", 1), ("G", 0)):
+    new = [{"action": "APPLIED", "candidate": {"sequence_nt": cand}, "evidence": {
+        "two_base_sites": [{"candidate_pos": 31, "consensus_pos": 30, "called": called,
+                            "base_counts": {"G": 18, "C": 12, "A": 1}}]}}]
+    check(f"two_base_sites, called {called}", het_masked_span(span, s0, v, new)[1], want)
+
 print(f"\n{'ALL OK' if not fails else f'{len(fails)} FAIL'}")
 sys.exit(1 if fails else 0)

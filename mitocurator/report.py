@@ -31,12 +31,14 @@ from Bio.Seq import Seq
 
 from .io import feature_name
 from .refinement import _normalize_token
+from .two_base_sites import site_id
 from .utils import cds_table, coding_nt, safe_get
 
 E = html.escape
 _CAND = ("APPLIED", "SUGGEST")
 _PLACEHOLDER = "__APPLY_GENES__"
 _IDS_PLACEHOLDER = "__APPROVED_CANDIDATES__"
+_SITES_PLACEHOLDER = "__APPROVED_TWO_BASE_SITES__"
 _LINE = 60
 
 
@@ -86,7 +88,10 @@ def _last_run_entries(lc_dir: Path) -> list[dict]:
     entries = [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
     rows = list(csv.DictReader(open(summ), delimiter="\t"))
     if not rows:
-        return []
+        # No gene in the run: only what was logged about the whole molecule.
+        last = [a for a in entries if a.get("run_id") == entries[-1].get("run_id")] \
+            if entries else []
+        return last if all(a["gene"] == "(molecule)" for a in last) else []
     run_id = rows[0].get("run_id")
     if run_id:
         return [a for a in entries if a.get("run_id") == run_id]
@@ -125,8 +130,8 @@ def reference_provenance(ref_gb: Path, code: int) -> dict[str, dict]:
 
 
 def _apply_config_text(config_path: Path, outdir: Path) -> str:
-    """The run's own config, set to apply, with placeholders for apply_genes and
-    approved_candidates."""
+    """The run's own config, set to apply, with placeholders for apply_genes,
+    approved_candidates and approved_two_base_sites."""
     raw = yaml.safe_load(Path(config_path).read_text()) or {}
     base = str(outdir).rstrip("/")
     for suffix in ("_suggest_output", "_suggest", "_output"):
@@ -138,6 +143,7 @@ def _apply_config_text(config_path: Path, outdir: Path) -> str:
     lc["mode"] = "apply"
     lc["apply_genes"] = _PLACEHOLDER
     lc["approved_candidates"] = _IDS_PLACEHOLDER
+    lc["approved_two_base_sites"] = _SITES_PLACEHOLDER
     lc.pop("apply_without_review", None)
     return yaml.safe_dump(raw, sort_keys=False, allow_unicode=True)
 
@@ -237,6 +243,90 @@ def _alignment_html(ref: str, qry: str, label: str) -> str:
     return head + "<pre class='aln'>" + "\n\n".join(lines) + "</pre>"
 
 
+# ── positions with two bases ────────────────────────────────────────────────
+
+_SUSPECT = {
+    "one_strand": "second base on one strand only",
+    "divergent_reads": "the reads of one base differ much more from the molecule",
+    "clipped_reads": "the reads of one base are mostly cut short",
+    "repeat": "in or next to a repeated stretch, where copies mix",
+}
+
+
+def _two_base_html(entry: dict | None, entries: list[dict], suggest: bool) -> str:
+    """The section on positions where the reads split between two bases."""
+    head = "<h2 id='two-base'>Positions with two bases</h2>"
+    if entry is None:
+        return head + "<p>Not examined in this run.</p>"
+    ev = entry["evidence"]
+    # What each candidate does at a site: {position: (gene, action, site)}
+    done = {s["position"]: (a["gene"], a["action"], s) for a in entries
+            for s in (a.get("evidence") or {}).get("molecule_two_base_sites") or []}
+
+    def row(s: dict) -> str:
+        where = "<br>".join(
+            f"<b>{E(f['gene'])}</b>" + (
+                f" codon {f['codon']}: " + (
+                    f"{E(f['major_aa'])}, no change" if f["major_aa"] == f["minor_aa"]
+                    else f"<b>{E(f['major_aa'])} / {E(f['minor_aa'])}</b>")
+                if "codon" in f else "") for f in s["features"]) or "between genes"
+        gene, act, c = done.get(s["position"], (None, None, None))
+        what, chosen, box = "", False, ""
+        if c:
+            base = c["candidate_base"]
+            chosen = act in _CAND and base in (s["major_base"], s["minor_base"]) \
+                and c["written_base"] == base != s["input_base"]
+            kept = c["written_base"] != base
+            if act not in _CAND:
+                what = f"candidate of {gene} has {base}, not written ({act})"
+            elif kept and suggest:
+                what = f"the candidate of {gene} has {base}; apply keeps {s['input_base']}"
+                if base != "N":
+                    what += " unless ticked"
+                    box = (f'<label><input type="checkbox" class="site" value="{E(site_id(c))}" '
+                           f'data-gene="{E(gene)}"> write {E(base)}</label>')
+            elif kept:
+                what = f"{s['input_base']} kept; the candidate of {gene} had {base}"
+            elif chosen:
+                what = f"the candidate of {gene} {'writes' if suggest else 'wrote'} {base}"
+            else:
+                what = f"unchanged by the candidate of {gene}"
+        why = "; ".join(_SUSPECT[r] for r in s["suspect"])
+        cls = " class='warnrow'" if chosen or box else ""
+        return (
+            f"<tr{cls}><td class='num'><b>{s['position']}</b></td><td>{where}</td>"
+            f"<td><code>{E(s['input_base'])}</code></td>"
+            f"<td class='num'>{s['major_base']} {s['major_reads']} "
+            f"({s['major_strands'][0]}+ {s['major_strands'][1]}−)</td>"
+            f"<td class='num'>{s['minor_base']} {s['minor_reads']} "
+            f"({s['minor_strands'][0]}+ {s['minor_strands'][1]}−)</td>"
+            f"<td class='num'>{100 * s['minor_fraction']:.0f}%</td>"
+            f"<td class='num'>{s['major_divergence_pct']:.1f} / {s['minor_divergence_pct']:.1f}</td>"
+            f"<td>{E(what)}{'<br>' + box if box else ''}</td>"
+            + (f"<td class='flags'>{E(why)}</td>" if why else "") + "</tr>")
+
+    def table(sites: list[dict], why: bool) -> str:
+        return ("<div class='card'><table><thead><tr><th>position</th><th>gene, residue</th>"
+                "<th>input</th><th>major base</th><th>second base</th><th>second (%)</th>"
+                "<th>read differences (%)<br>major / second</th><th>candidate</th>"
+                + ("<th>why suspect</th>" if why else "") + "</tr></thead><tbody>"
+                + "".join(row(s) for s in sites) + "</tbody></table></div>")
+
+    good = [s for s in ev["sites"] if not s["suspect"]]
+    bad = [s for s in ev["sites"] if s["suspect"]]
+    out = [head, "<p class='sub'>Where a second base is in at least 20% of the reads, over the "
+           f"whole molecule ({ev['positions_scanned']:,} positions with enough reads). The reads "
+           "show the mixture, not its cause: it can be heteroplasmy, a nuclear copy (NUMT), more "
+           "than one individual or contamination. Positions and bases are those of "
+           "<code>refined.gb</code>, plus strand; a read pair counts once, the strands (+ −) "
+           "count each read.</p>",
+           table(good, False) if good else "<p>No reliable position with two bases.</p>"]
+    if bad:
+        out.append(f"<details><summary>{len(bad)} suspect position(s): the reads of one of the "
+                   f"bases look misplaced or wrong</summary>{table(bad, True)}</details>")
+    return "".join(out)
+
+
 # ── the page ────────────────────────────────────────────────────────────────
 
 def write_report(config: dict, config_path: Path, root: Path,
@@ -249,6 +339,8 @@ def write_report(config: dict, config_path: Path, root: Path,
     entries = lc_entries if lc_entries is not None else _last_run_entries(lc_dir)
     molecule = [a for a in entries if a.get("gene") == "(molecule)"]
     entries = [a for a in entries if a.get("gene") != "(molecule)"]
+    two_base = next((a for a in molecule if a["problem"] == "TWO_BASE_SITES"), None)
+    molecule = [a for a in molecule if a is not two_base]
 
     refined = SeqIO.read(root / "04_refinement" / "refined.gb", "genbank")
     final_gb = fm_dir / "final_molecule.gb"
@@ -320,6 +412,16 @@ def write_report(config: dict, config_path: Path, root: Path,
             tail = len(seq) - len(seq.rstrip("N"))
             flags.append(f"{n} N would be written into the molecule"
                          + (f", {tail} of them in the 3′ tail" if tail else ""))
+        for s in ev.get("molecule_two_base_sites") or []:
+            base = s["candidate_base"]
+            if act in _CAND and base in (s["major_base"], s["minor_base"]) \
+                    and base != s["input_base"]:
+                flags.append(
+                    f"chooses {base} at {s['position']}, where the reads have two bases "
+                    f"({s['major_base']} {s['major_reads']}, {s['minor_base']} {s['minor_reads']}"
+                    f"{'; suspect' if s['suspect'] else ''})"
+                    + (f"; apply keeps {s['input_base']} unless ticked under Positions with two bases"
+                       if s["written_base"] != base else ""))
         if ev.get("neighbour_regression"):
             flags.append("the splice breaks " + "; ".join(
                 f"{k}: {v}" for k, v in ev["neighbour_regression"].items()))
@@ -449,7 +551,7 @@ def write_report(config: dict, config_path: Path, root: Path,
         tpl = json.dumps(_apply_config_text(config_path, root)).replace("</", "<\\/")
         name = Path(config_path).stem + "_apply.yaml"
         export = f"""<h2>Apply config</h2>
-<p>Tick the SUGGEST candidates to apply in the table above. Unticked candidates are
+<p>Tick the SUGGEST candidates to apply in the candidate table. Unticked candidates are
 still rebuilt by the apply run and logged as <code>NOT_SELECTED</code> or
 <code>NOT_APPROVED</code>, and so is any candidate that no longer matches the one shown
 here. The config is this run's own, with <code>local_consensus.mode: apply</code> and a new
@@ -460,6 +562,7 @@ here. The config is this run's own, with <code>local_consensus.mode: apply</code
 <script>
 const TPL = {tpl};
 const PH = {json.dumps(_PLACEHOLDER)}, PH_IDS = {json.dumps(_IDS_PLACEHOLDER)};
+const PH_SITES = {json.dumps(_SITES_PLACEHOLDER)};
 function render() {{
   const p = [...document.querySelectorAll('.pick:checked')];
   const g = [...new Set(p.map(x => x.dataset.gene))];
@@ -468,9 +571,11 @@ function render() {{
   msg.textContent = p.length ? p.length + ' candidate(s): ' + g.join(', ')
     : 'Tick at least one candidate.';
   document.getElementById('cfg').textContent = TPL.replace(PH, '[' + g.join(', ') + ']')
-    .replace(PH_IDS, '[' + p.map(x => x.value).join(', ') + ']');
+    .replace(PH_IDS, '[' + p.map(x => x.value).join(', ') + ']')
+    .replace(PH_SITES, '[' + [...document.querySelectorAll('.site:checked')]
+      .filter(x => g.includes(x.dataset.gene)).map(x => x.value).join(', ') + ']');
 }}
-document.querySelectorAll('.pick').forEach(x => x.addEventListener('change', render));
+document.querySelectorAll('.pick, .site').forEach(x => x.addEventListener('change', render));
 document.getElementById('copy').addEventListener('click', async () => {{
   const cfg = document.getElementById('cfg'), msg = document.getElementById('msg');
   let ok = true;
@@ -566,6 +671,7 @@ genetic code {code} · reference <code>{E(str(ref_gb or '—'))}</code></p>
  '<th>ref. coverage (%)<br>annot. → cand.</th><th>reads in MAFFT</th><th>splice span (input)</th>'
  '<th>warnings</th></tr></thead><tbody>' + ''.join(rows) + '</tbody></table></div>' if rows
  else '<p>No candidates in this run.</p>'}
+{_two_base_html(two_base, entries, suggest)}
 {export}
 <h2>Evidence and alignment against the reference protein</h2>
 {''.join(cards) or '<p>No candidates in this run.</p>'}

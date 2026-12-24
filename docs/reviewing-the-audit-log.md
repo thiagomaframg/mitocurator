@@ -337,11 +337,52 @@ And two entries that are about the molecule, not a gene. Both have
 
 | `gene` / `problem` | |
 |---|---|
+| `(molecule)` / `TWO_BASE_SITES` | positions where the reads split between two bases, in every run with reads |
 | `(scaffold)` / `SCAFFOLD_MISMATCH` | candidates and assembly too divergent across several genes |
 | `(molecule)` / `APPLIED_CDS_HAS_INTERNAL_STOP` | after applying, a CDS in the molecule still has internal stops |
 
 `DIAGNOSE_ONLY` means they report and decide nothing. Which is exactly why you
 have to read them.
+
+### `TWO_BASE_SITES`: positions where the reads have two bases
+
+The reads are mapped to the whole molecule as it entered the step, and every position
+with `min_depth` reads or more is examined, inside or outside the genes under repair.
+A site is listed when the second base is in at least 20% of the reads and in 3 or more,
+and the two bases together make 90% of them. Bases below quality 20 do not count, and
+a read pair counts once; the strand counts are per read. `positions_scanned` says how
+much of the molecule had enough reads: a low number means little was examined. Above a
+mean depth of 2,000 a fixed subset of the reads is used (`reads_fraction_used`).
+
+The reads show the mixture, not its cause. It can be heteroplasmy, a nuclear copy
+(NUMT), more than one individual or contamination, and nothing here tells them apart.
+
+Each site has `position` (1-based, `refined.gb`, plus strand), `input_base`, the two
+bases with their counts, `minor_fraction`, `major_strands` and `minor_strands`
+(forward, reverse), and `features`: the genes there and, in a CDS, the codon and the
+residue each base gives. `suspect` is empty for a reliable site, or says why not:
+
+| `suspect` | |
+|---|---|
+| `one_strand` | the second base is on one strand only, and the other base is not (Fisher, p < 0.01) |
+| `divergent_reads` | the reads of the two bases differ from the molecule by amounts more than 1 percentage point apart |
+| `clipped_reads` | the fractions of reads cut short by 10 nt or more are over 0.5 apart |
+| `repeat` | a 31-mer within 150 nt occurs elsewhere in the molecule, so copies mix |
+
+Suspect is not false. A second individual, or a second haplotype, more than 1% away
+from the first also comes out as `divergent_reads`, and a real variant inside a repeat
+as `repeat`. The limits were set on 18 amphibian runs, one snake and one bumblebee,
+without independent validation.
+
+The scan changes no consensus and no decision. An entry with a candidate also has:
+
+- `molecule_two_base_sites`: the sites under its splice, with `candidate_base` and
+  `written_base`. They differ where the input's ambiguity code is kept
+  ([`approved_two_base_sites`](configuration.md#approved_two_base_sites--ambiguity-codes-and-positions-with-two-bases)).
+- `two_base_sites`: the same limits on the columns of the gene's own consensus, in
+  candidate coordinates, with what the consensus `called` (`N` below `maj_freq`). It
+  uses other reads and no quality filter, so the counts differ a little. Logs from
+  before this name have `heteroplasmic_sites`, which listed the `N` columns only.
 
 ### `TERMINAL_STOP_READS`: a base lost from the stop codon
 

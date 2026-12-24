@@ -308,7 +308,13 @@ run prints the pair it took, and the annotation's `inference` qualifier names th
 reference. A side whose neighbour is an rRNA, a CDS, or a tRNA that occurs twice
 (Leu, Ser) is left open and the other one is the only anchor.
 
-If the reference annotates no control region, only the A+T scan runs. The scan
+`input.reference_gb` may hold several records. The pair then comes from the last
+record that gives one, the rule already used for the genes, so the order of the
+records decides; records without a usable control region are passed over. One open
+side is enough for a record to count. The accession printed, and written in
+`inference`, is that of the record the pair came from.
+
+If no record gives a pair, only the A+T scan runs. The scan
 needs `at_rich_min_len` and `at_rich_min_at` (500 bp, 75% A+T), which most
 vertebrate control regions do not reach: there, either use a reference that
 annotates the region or declare the pair.
@@ -453,6 +459,22 @@ disk.
 
 You do not have to write the lists by hand: the `report_<organism>.html` of a `suggest` run
 has a checkbox per SUGGEST candidate and writes this config for you to copy.
+
+### `approved_two_base_sites` — ambiguity codes and positions with two bases
+
+```yaml
+local_consensus:
+  approved_two_base_sites: [7160G]            # position in refined.gb, base to write
+```
+
+Where the reads split between two bases and the input already has an ambiguity code
+that covers both (an `R` where they have G and A), `apply` keeps the code, even
+inside an approved candidate: the majority base would drop a variant the reads show.
+Listing the site as position and base, plus strand, writes that base instead. The
+report has a checkbox for it. Not listed, or the key left out, the code stays, also with
+`apply_without_review`. A suspect site and an input with a plain base are not
+affected: the candidate is written as it is. See
+[positions with two bases](reviewing-the-audit-log.md#two_base_sites-positions-where-the-reads-have-two-bases).
 
 `apply_without_review: true` waives `approved_candidates`, for benchmarks and
 other runs where nothing is reviewed. Each applied entry then records
@@ -619,7 +641,8 @@ the report says so.
 
 Needs `racon` on the PATH and exactly one reads file. Measured on HiFi and ONT
 only; Illumina and CLR are untested. The consensus is a majority vote, so it
-carries no ambiguity codes and records no heteroplasmy.
+carries no ambiguity codes and lists no two-base sites of its own; the scan of the
+whole molecule still covers its positions.
 
 ## `final_molecule`
 

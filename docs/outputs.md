@@ -68,9 +68,16 @@ existing directory with `mitocurator report --config <config>`.
   without changing its length); which bases of neighbouring features the splice
   would change, and how many to `N`; and a candidate identical to the annotated
   CDS, whose application changes nothing. None of these changes a verdict.
+- **Positions with two bases**: where the reads split between two bases, over the
+  whole molecule, with the counts, the strands, the residue each base gives and what the
+  candidate does there; a site where the candidate chooses one is highlighted. Suspect
+  sites are in a closed list below, with the reason. In a `suggest` run, a checkbox
+  approves writing the majority base over an ambiguity code of the input. See
+  [the audit log](reviewing-the-audit-log.md#two_base_sites-positions-where-the-reads-have-two-bases).
 - **Apply config.** In a `suggest` run each SUGGEST candidate has a checkbox, and
   the page writes this run's config with `local_consensus.mode: apply`,
-  `apply_genes` and `approved_candidates` set to what was ticked, and
+  `apply_genes`, `approved_candidates` and `approved_two_base_sites` set to what was
+  ticked, and
   `output.outdir` ending in `_apply_output`. **Copy apply config** puts it on the
   clipboard, to be pasted into a new file; with nothing ticked the button is off.
 - **Evidence per gene**: the read counts at each filter, and the global protein

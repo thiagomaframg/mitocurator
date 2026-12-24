@@ -843,11 +843,16 @@ def refine_annotation(config, input_gb, outdir):
     control_region_flanks = safe_get(config, ["refinement", "control_region_flanks"], "reference")
     flank_source = ""
     if control_region_flanks == "reference" and annotate_at:
-        reference = read_record(ref_gb)[0] if ref_gb else None
-        control_region_flanks = flanks_from_reference(reference) if reference else []
+        # The reference may hold several records. The last one that gives a pair wins,
+        # as with the genes (_load_ref_proteins).
+        control_region_flanks, reference_id = [], None
+        for reference in SeqIO.parse(str(ref_gb), "genbank") if ref_gb else ():
+            pair = flanks_from_reference(reference)
+            if pair:
+                control_region_flanks, reference_id = pair, reference.id
         if control_region_flanks:
-            flank_source = f" (from the annotation of reference {reference.id})"
-            print(f"      control region flanks from reference {reference.id}: "
+            flank_source = f" (from the annotation of reference {reference_id})"
+            print(f"      control region flanks from reference {reference_id}: "
                   f"{' + '.join(x or '(not a unique tRNA)' for x in control_region_flanks[0])}")
         else:
             print("      control region flanks: none in the reference annotation; A+T scan only")
