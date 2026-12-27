@@ -6,8 +6,12 @@ cuts the molecule there, so the 5' part sits at the other end of the linear
 sequence. The splice replaced the annotated part with the whole gene and the 5'
 part stayed, written twice (benchmark grid 2026-11-27: 9 of 779 runs, COX1).
 
-split_genes and clear_origin are checked directly, then a whole `run` in apply:
-the final molecule must be the truth, whatever its origin.
+The same with only 24 nt on the other side, which no tblastn hit shows: they were
+left out of the repair and of the gene (seen in a stingless bee, COX1 7 codons short).
+
+split_genes, clear_origin and find_gene_feature are checked directly, then two whole
+`run`s in apply: the final molecule must be the truth, whatever its origin, and start
+with the whole COX1.
 """
 import random
 import subprocess
@@ -23,7 +27,7 @@ from Bio.SeqRecord import SeqRecord
 
 REPO = Path(__file__).parent.parent
 sys.path.insert(0, str(REPO))
-from mitocurator.rotate import clear_origin, split_genes
+from mitocurator.rotate import clear_origin, find_gene_feature, split_genes
 
 STOPS     = {"TAA", "TAG"}
 GENE_NT   = 900
@@ -31,7 +35,8 @@ SPACER    = 500
 READ_LEN  = 1500
 COVER     = 60
 ERR_RATE  = 0.001
-LOST_AT   = 300   # the base COX1 loses in the assembly
+# The base COX1 loses in the assembly: far from its start, and 24 nt into it.
+LOST_AT   = {"far": 300, "near": 22}
 
 failures = []
 
@@ -55,9 +60,12 @@ def check_split_genes():
           split_genes({"G": [near, (1, 100, 10000, 9701, 150.0)]}, size, n, pad), {})
     check("other hit with the residues already there",
           split_genes({"G": [near, (101, 200, 9701, 10000, 150.0)]}, size, n, pad), {})
-    check("overflow within the pad",
-          split_genes({"G": [(11, 300, 1, 870, 400.0), (1, 10, 9971, 10000, 20.0)]},
-                      size, n, pad), {})
+    check("overflow within the pad needs no second hit",
+          split_genes({"G": [(11, 300, 1, 870, 400.0)]}, size, n, pad), {"G": (-30, 870)})
+    check("overflow within the pad, − strand",
+          split_genes({"G": [(1, 290, 870, 1, 400.0)]}, size, n, pad), {"G": (-30, 870)})
+    check("gene that ends at the origin",
+          split_genes({"G": [(1, 300, 1, 900, 400.0)]}, size, n, pad), {})
     # − strand: the residues past the left end are the C-terminal ones.
     check("− strand, rest at the other end",
           split_genes({"G": [(1, 200, 600, 1, 400.0), (201, 300, 10000, 9701, 150.0)]},
@@ -65,6 +73,18 @@ def check_split_genes():
     check("past the right end",
           split_genes({"G": [(1, 200, 9401, 10000, 400.0), (201, 300, 1, 300, 150.0)]},
                       size, n, pad), {"G": (9400, 10300)})
+
+
+def check_find_gene_feature():
+    # The splice widens the CDS; the gene feature keeps the annotator's extent until
+    # the final step.
+    rec = SeqRecord(Seq("A" * 1000), features=[
+        SeqFeature(FeatureLocation(a, b, strand=1), type=t, qualifiers={"gene": [g]})
+        for t, g, a, b in (("gene", "COX1", 124, 400), ("CDS", "COX1", 100, 400),
+                           ("gene", "ND1", 500, 800))])
+    check("the CDS before its gene feature",
+          int(find_gene_feature(rec, "COX1").location.start), 100)
+    check("a gene feature alone", int(find_gene_feature(rec, "ND1").location.start), 500)
 
 
 def check_clear_origin():
@@ -87,8 +107,9 @@ def write_gb(path: Path, seq: str, coords: dict, name: str):
     rec = SeqRecord(Seq(seq), id=name, name=name, description=name,
                     annotations={"molecule_type": "DNA", "topology": "circular"})
     for gene, (a, b) in coords.items():
-        rec.features.append(SeqFeature(FeatureLocation(a, b, strand=1), type="CDS",
-                                       qualifiers={"gene": [gene]}))
+        for kind in ("gene", "CDS"):
+            rec.features.append(SeqFeature(FeatureLocation(a, b, strand=1), type=kind,
+                                           qualifiers={"gene": [gene]}))
     SeqIO.write(rec, str(path), "genbank")
 
 
@@ -105,7 +126,8 @@ def write_reads(source: str, path: Path, rng):
             fh.write(f"@r{i}\n{s}\n+\n{'I' * len(s)}\n")
 
 
-def check_run(tmp: Path):
+def check_run(tmp: Path, case: str):
+    lost_at = LOST_AT[case]
     rng = random.Random(17)
     spacer = lambda: "".join(rng.choice("ACGT") for _ in range(SPACER))
     cox1, cytb = random_cds(GENE_NT, rng), random_cds(GENE_NT, rng)
@@ -116,9 +138,9 @@ def check_run(tmp: Path):
              {"COX1": (c0, c0 + GENE_NT), "CYTB": (b0, b0 + GENE_NT)}, "ref")
     write_reads(truth, tmp / "reads.fastq", rng)
 
-    asm = truth[:c0 + LOST_AT] + truth[c0 + LOST_AT + 1:]
+    asm = truth[:c0 + lost_at] + truth[c0 + lost_at + 1:]
     write_gb(tmp / "assembly.gb", asm,
-             {"COX1": (c0 + LOST_AT + 2, c0 + GENE_NT - 1),
+             {"COX1": (c0 + lost_at + 2, c0 + GENE_NT - 1),
               "CYTB": (b0 - 1, b0 + GENE_NT - 1)}, "synth")
 
     config = {
@@ -142,22 +164,27 @@ def check_run(tmp: Path):
         print(run.stdout[-3000:], run.stderr[-3000:])
         failures.append("run failed")
         return
-    mol = str(SeqIO.read(tmp / "out/07_final_molecule/final_molecule.gb",
-                         "genbank").seq).upper()
-    check("final length", len(mol), len(truth))
-    check("final molecule is the truth", len(mol) == len(truth) and mol in truth + truth,
-          True)
-    check("origin moved",
+    final = SeqIO.read(tmp / "out/07_final_molecule/final_molecule.gb", "genbank")
+    mol = str(final.seq).upper()
+    check(f"{case}: final length", len(mol), len(truth))
+    check(f"{case}: final molecule is the truth",
+          len(mol) == len(truth) and mol in truth + truth, True)
+    check(f"{case}: whole COX1 at the start",
+          [str(f.location) for f in final.features
+           if f.type == "CDS" and f.qualifiers["gene"] == ["COX1"]], [f"[0:{GENE_NT}](+)"])
+    check(f"{case}: origin moved",
           (tmp / "out/02_rotation/before_refinement/origin_moved.tsv").exists(), True)
 
 
 def main():
     check_split_genes()
     check_clear_origin()
+    check_find_gene_feature()
     out = REPO / "output_test"
     out.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=out) as tmp:
-        check_run(Path(tmp))
+    for case in LOST_AT:
+        with tempfile.TemporaryDirectory(dir=out) as tmp:
+            check_run(Path(tmp), case)
     print(f"\n{'TEST OK' if not failures else 'TEST FAILED'}")
     for x in failures:
         print(f"  - {x}")

@@ -179,29 +179,14 @@ Two further safeguards worth knowing about:
 
 One JSON object per decision, appended to `05_local_consensus/audit_log.jsonl`:
 
-```json
-{
-  "timestamp": "2026-11-10T22:13:39",
-  "gene": "ND1",
-  "problem": "INTERNAL_STOP",
-  "evidence": {
-    "type": "reads_tblastn_mafft_consensus",
-    "stop_codons_before": 2, "stop_codons_after": 0,
-    "reads_fetched_from_bam": 2101, "reads_with_tblastn_hit": 37,
-    "reads_passing_stop_filter": 37, "consensus_n_fraction": 0.0,
-    "ref_protein_identity_pct": 88.4, "pident_cutoff_method": "density_valley",
-    "numt_suspected": false
-  },
-  "candidate": {
-    "length_nt": 960, "length_aa": 319,
-    "internal_stops": 0, "terminal_stop": "yes",
-    "fasta_path": "05_local_consensus/ND1/ND1_candidate.fa"
-  },
-  "action": "SUGGEST",
-  "tools": { "minimap2": "2.26-r1175", "tblastn": "2.12.0+", "mafft": "v7.490" },
-  "commands": ["tblastn -query ... ", "minimap2 -t 16 -ax sr ..."]
-}
-```
+<p align="center">
+  <img src="docs/img/audit-log-entry.png" width="100%"
+       alt="Excerpt of one audit-log entry, the repair of ND5, with its fields grouped by colour: what was found (problem), evidence from the reads (read counts, stop codons before and after, thresholds, two-base sites), gate measurements (identities, length budget, overlap with other genes, splice coordinates), candidate (id, sequence, length, stops, FASTA path), decision (action) and provenance (tool versions, command lines, MitoCurator version).">
+</p>
+
+<p align="center">
+  <sub><b>Figure 2</b> — Excerpt of the entry for ND5 of <i>Gaidropsarus vulgaris</i>, repaired from HiFi reads. The error, one inserted base, was introduced on purpose for the benchmark. Ellipses mark omitted fields and shortened values.</sub>
+</p>
 
 Every claim about the curated mitogenome can be traced back to the reads that produced
 it, with the command line that produced them.

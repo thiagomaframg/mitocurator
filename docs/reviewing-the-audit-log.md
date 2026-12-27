@@ -12,6 +12,19 @@ All the numbers below are from real runs on amphibian and fish samples.
 
 ## One entry, field by field
 
+The parts of an entry and what each one is about:
+
+<p align="center">
+  <img src="img/audit-log-entry.png" width="100%"
+       alt="Excerpt of one audit-log entry, the repair of ND5, with its fields grouped by colour: what was found (problem), evidence from the reads (read counts, stop codons before and after, thresholds, two-base sites), gate measurements (identities, length budget, overlap with other genes, splice coordinates), candidate (id, sequence, length, stops, FASTA path), decision (action) and provenance (tool versions, command lines, MitoCurator version).">
+</p>
+
+<p align="center">
+  <sub>Excerpt of the entry for ND5 of <i>Gaidropsarus vulgaris</i>, repaired from HiFi reads. The error, one inserted base, was introduced on purpose for the benchmark. Ellipses mark omitted fields and shortened values.</sub>
+</p>
+
+Another entry, with more of its fields, as text:
+
 ```json
 {
   "timestamp": "2026-11-11T01:07:43",
@@ -201,10 +214,9 @@ On a circular molecule an end can fall past the end of the linear sequence (a ge
 across the origin). The consensus is then cut where the sequence ends and scanned
 again, so the CDS comes out shorter than the gene; when no window fits, the action
 is `REJECTED_CROSSES_ORIGIN`. A splice never writes across the origin. A gene the
-origin splits by more than `shift_nt` is dealt with before refinement, which moves
-the origin off it (`02_rotation/before_refinement/origin_moved.tsv`, see
-[`outputs.md`](outputs.md)); coordinates in the log are then those of the moved
-molecule.
+origin splits is dealt with before refinement, which moves the origin off it
+(`02_rotation/before_refinement/origin_moved.tsv`, see [`outputs.md`](outputs.md));
+coordinates in the log are then those of the moved molecule.
 
 ### The RNA neighbourhood
 

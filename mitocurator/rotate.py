@@ -10,7 +10,9 @@ from .utils import (ANCHOR_MIN_COV, ANCHOR_TBLASTN_EVALUE, _run_tblastn, ensure_
 
 def find_gene_feature(record, gene_name: str):
     target = normalize_gene_name(gene_name).upper()
-    for feat in record.features:
+    # The CDS or RNA before its gene feature: a repair widens the CDS, and the gene
+    # feature follows it only in the final step.
+    for feat in sorted(record.features, key=lambda f: f.type not in ("CDS", "tRNA", "rRNA")):
         if feat.type == "source":
             continue
         names = []
@@ -91,8 +93,9 @@ def split_genes(hits: dict, lengths: dict, n: int, pad: int) -> dict:
 
     hits: gene -> [(qstart, qend, sstart, send, bitscore)]; lengths: gene -> residues;
     n: molecule length. A gene is split when its best hit, extended over the residues
-    it leaves unaligned, runs more than pad nt past an end of the linear sequence and
-    another hit on the same strand has those residues at the other end.
+    it leaves unaligned, runs past an end of the linear sequence. Beyond pad nt,
+    another hit on the same strand must have those residues at the other end; up to
+    pad nt they are too few for a hit of their own, and the overflow is enough.
 
     Returns gene -> (start, end), 0-based on the molecule, one of them outside [0, n].
     """
@@ -107,7 +110,10 @@ def split_genes(hits: dict, lengths: dict, n: int, pad: int) -> dict:
         start = min(ss, se) - 1 - (before if plus else after)
         end = max(ss, se) + (after if plus else before)
         for over, left in ((-start, True), (end - n, False)):
+            if over <= 0:
+                continue
             if over <= pad:
+                split[gene] = (start, end)
                 continue
             for q0, q1, s0, s1, _ in found:
                 there = (min(s0, s1) - 1 >= n - over - pad if left

@@ -123,17 +123,20 @@ in `02_rotation/` itself.
 The first pass follows the annotation, so an error that cuts the annotation of
 `rotate_to` short, or in two, leaves the origin inside that gene. The reference
 proteins are searched for such a gene (`origin_check_tblastn.tsv`): its best hit,
-extended over the residues it leaves unaligned, runs more than
-`local_consensus.shift_nt` past one end of the sequence, and another hit on the
-same strand has those residues at the other end. The origin then goes to the middle
-of the longest stretch clear of that gene and of every annotated CDS and RNA, in
-`*.origin_moved.gb`, and `origin_moved.tsv` records the split genes, their extents
-and the cut (position in the file the first pass wrote, or in the input when that
-pass was skipped). No base changes. Everything from MiTFi to local consensus,
-audit-log coordinates included, refers to this molecule; the second pass rotates to
-`rotate_to` as usual. The reference is needed: without `input.reference_gb`, or when
-every stretch is covered, the origin stays where it was. A fragment too short for
-tblastn to hit is not seen.
+extended over the residues it leaves unaligned, runs past one end of the sequence.
+Beyond `local_consensus.shift_nt`, another hit on the same strand must have those
+residues at the other end; up to it, they are too few for a hit of their own, and
+the overflow is enough. A whole gene at the very end of the sequence also
+overflows when the reference protein is a few residues longer; moving the origin
+does it no harm. The origin then goes to the middle of the longest stretch clear
+of that gene and of every annotated CDS and RNA, in `*.origin_moved.gb`, and
+`origin_moved.tsv` records the split genes, their extents and the cut (position in
+the file the first pass wrote, or in the input when that pass was skipped). No
+base changes. Everything from MiTFi to local consensus, audit-log coordinates
+included, refers to this molecule; the second pass rotates to `rotate_to` as
+usual. The reference is needed: without `input.reference_gb`, or when every
+stretch is covered, the origin stays where it was. A fragment longer than
+`shift_nt` that tblastn does not hit is not seen.
 
 ## 03_mitfi_fallback/audit.json
 
